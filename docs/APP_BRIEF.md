@@ -348,8 +348,10 @@ an earlier attempt may have written: the ledger is asked, and rows already
 there turn the card into "Saqlandi" ("Avvalgi urinishda saqlangan"). A card
 whose draft has left the cache asks the ledger (`voiceDraftWasSaved_` looks
 for the draft's request id): rows there make it "already saved, do not send
-again"; no rows make it "nothing was saved and nothing will be — send it again
-if needed", because the lookup and a void of the request id are one step
+again"; no rows make it "nothing was saved and nothing will be: use a newer
+card of this note if one came, otherwise send it again if needed" (a pick or a
+correction may have replaced it with a card whose delivery only looked
+failed), because the lookup and a void of the request id are one step
 under the lock (`voiceSettleExpired_`), so a confirmation still on its way is
 refused when it reaches the ledger. A lookup that fails says neither: the
 card keeps its buttons and asks for another press in a minute, never for a

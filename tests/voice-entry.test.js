@@ -474,6 +474,7 @@ test('a card whose draft is gone and whose rows are not in the ledger is settled
   press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
   const text = lastEdit(gas).text;
   assert.ok(text.includes('hech narsa saqlanmagan va endi saqlanmaydi'), text);
+  assert.ok(text.indexOf('yangiroq kartasi') < text.indexOf('qayta yuboring'), 'a newer card of the note comes before a resend');
   assert.strictEqual(buttons(lastEdit(gas)).length, 0);
 });
 
@@ -611,6 +612,30 @@ test('a confirmation on its way when the card was cancelled cannot write after "
   assert.ok(lastEdit(gas).text.includes('Bekor qilindi'), lastEdit(gas).text);
   assert.strictEqual(transactions(gas).length, 0);
   assert.strictEqual(draftKeys(gas).length, 0);
+});
+
+test('a void made by "Bekor qilish" holds while the record fills up, so the confirmation on its way is still refused', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm, cancel] = buttons(card);
+  setDraft(gas, { state: 'saving', savingAt: Date.now(), savingBy: 'the-first-press' });
+  const write = gas.createTransactionBulk_;
+  let full = null;
+  gas.createTransactionBulk_ = (doc, payload) => {
+    // The first press gives its claim back and the owner cancels...
+    gas.voiceReleaseClaim_(gas.CacheService.getScriptCache(), draftKeys(gas)[0], 'the-first-press');
+    press(gas, cancel.callback_data, OWNER_ID, plain(card.text));
+    // ...then other voids in force fill the record before this press gets to the ledger.
+    for (let i = 1; i < gas.BULK_VOID_MAX; i++) gas.voidBulkRequest_(doc, 'wv_1764400000000_fill' + String(i).padStart(4, '0'));
+    try { gas.voidBulkRequest_(doc, 'wv_1764400000001_more01'); } catch (error) { full = String(error); }
+    return write(doc, payload);
+  };
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  gas.createTransactionBulk_ = write;
+
+  assert.ok(/to'la/.test(full || ''), 'the record was full: ' + full);
+  assert.ok(lastEdit(gas).text.includes('Bekor qilindi'), lastEdit(gas).text);
+  assert.strictEqual(transactions(gas).length, 0, 'the cancelled request was not dropped to make room');
 });
 
 test('a voice message whose claim cannot be read is not heard: nothing is paid for, and the owner is told', () => {

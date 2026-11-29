@@ -20996,12 +20996,15 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
     // confirmation went through but could not be redrawn keeps its button,
     // and telling its owner to dictate the note again would book it twice.
     // And it is only said once it will stay true (`voiceSettleExpired_`).
+    // The card may have been replaced (a pick or a correction) by one whose
+    // delivery looked failed but was not, so a newer card comes before a resend.
     var outcome;
     try {
       outcome = voiceSettleExpired_(doc, requestBase)
         ? "✅ Bu qoralama allaqachon saqlangan. Yozuvlari Tarixda — qayta yubormang."
-        : "⌛ Bu qoralamaning muddati o'tgan. Undan hech narsa saqlanmagan va endi saqlanmaydi — " +
-          "kerak bo'lsa, xabarni qayta yuboring.";
+        : "⌛ Bu qoralamaning muddati o'tgan. Undan hech narsa saqlanmagan va endi saqlanmaydi. " +
+          "Shu xabarning yangiroq kartasi kelgan bo'lsa, o'shandan foydalaning. Aks holda, kerak bo'lsa, " +
+          "xabarni qayta yuboring.";
     } catch (lookupError) {
       // Not settled, so neither answer may be given: a confirmation still on
       // its way could write after a "send it again". The buttons stay, and
