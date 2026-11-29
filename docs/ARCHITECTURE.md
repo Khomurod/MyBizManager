@@ -1219,8 +1219,9 @@ bot: voice → getFile → bytes ┘   1. voiceTranscribe_         └─ bot: c
    asks for a verbatim transcript — Uzbek in Latin, Russian in Cyrillic — and
    lists the tenant names so they are spelt the app's way. The text is read
    from the `model_output` steps (older `outputs[]` shape accepted). A 400 is
-   retried once as the plain request, because a model that does not take one
-   optional setting refuses the whole call. The browser's container type is
+   retried once without `generation_config`, because a model that does not
+   take that setting refuses the whole call; `store: false` stays on both. A
+   transcript longer than `VOICE_MAX_TEXT_LENGTH` (3 000) is refused whole. The browser's container type is
    mapped to what the service names (`audio/webm;codecs=opus` → `audio/webm`,
    `audio/mp4` → `audio/m4a`); anything not on `VOICE_AUDIO_TYPES` is refused.
 2. **Text → entries.** `POST …/v1/messages` with `output_config.format`
@@ -1235,13 +1236,18 @@ bot: voice → getFile → bytes ┘   1. voiceTranscribe_         └─ bot: c
    `<transcript>` tags.
 3. **Entries → draft.** `normalizeVoiceEntries_` rebuilds each entry from
    scratch (see the Brief) and attaches `problem` (`""` when it can be saved)
-   and, for an unrecognised object, `heard`. `canConfirm` is true only when
-   there is at least one entry and none has a problem.
+   and, for an unrecognised object, `heard`. A period more than
+   `VOICE_MAX_PERIOD_DISTANCE` (12) months from the current one is a problem.
+   An expense with no object, and a period that is neither empty nor
+   canonical, are problems too. `canConfirm` is true only when there is at
+   least one entry, none has a problem, and none was dropped: entries past the
+   tenth are left off, the note says how many, and the card is blocked.
 
 **The Telegram side.** `handleOmadTelegramUpdate_` hands a `message.voice` —
 after the private-chat check and the authorization gate, which the handler
 repeats — to `handleVoiceTelegramMessage_`. It marks the message seen
-(`voice_seen_<chat>_<message>`), refuses a recording over 180 s / ~3 MB before
+(`voice_seen_<chat>_<message>`, read and written under the script lock so
+overlapping deliveries cannot both claim it), refuses a recording over 180 s / ~3 MB before
 downloading it, charges the `voice` rate limit, sends a placeholder, builds the
 draft and edits the placeholder into the card. A confirmable draft is stored as
 `vdraft_<fromId>_<draftId>` (`{ state, transcript, note, entries }`, entries
@@ -1250,9 +1256,30 @@ already in bulk shape) for six hours. `processOmadCallback_` routes
 `/yangi` session is read. Confirm: `createTransactionBulk_` with request id
 `tgv_<fromId>_<draftId>`, source `Telegram`, created by `telegram_voice`; the
 draft is marked `saved` before anything else can fail, reports are queued, the
-card is edited, and the queue is drained. A refused save leaves the card and
-both buttons. Cancel removes the draft; a saved draft cannot be cancelled from
-the card (that is a cancellation in Tarix, with its own record).
+card is edited, and the queue is drained.
+
+What a press does is decided by `voiceClaimDraft_` under the script lock, so
+the two buttons cannot both act on a pending draft. The draft's `state` moves
+`pending` → `saving` (with `savingAt`) → `saved`; a refused save puts it back
+to `pending` and leaves the card and both buttons, a save that *threw* leaves
+the claim in place and says "Saqlangani noma'lum" (the next confirm is the same
+submission). Cancel removes a `pending` draft only: during `saving` it answers
+"hozir saqlanmoqda" and touches nothing, and a saved draft cannot be cancelled
+from the card (that is a cancellation in Tarix, with its own record). A
+`saving` claim older than `VOICE_SAVING_STALE_MS` (7 min, longer than either
+runtime lets an execution live) belonged to a confirmation that died, and
+`voiceDraftWasSaved_` — a scan of the ledger's `Request_ID` column for the
+draft's base — says whether it wrote. The same lookup answers a press on a
+card whose draft is gone. A press on a card whose text already begins "✅"
+sends nothing — Telegram refuses an edit that changes nothing, and
+`telegramFetch_` records every refusal for the health page.
+
+`voiceCardFits_` is asked before a draft is stored: every entry, whole, must
+fit in `TELEGRAM_MAX_TEXT_LENGTH` less `VOICE_CARD_RESERVE`, or the draft is
+refused. `buildVoiceCardText_` then shortens only the transcript on such a
+card; on a card that was never confirmable it may shorten comments as well.
+Either way the text is shortened before it is escaped and assembled — finished
+HTML is never sliced.
 
 **The web side.** The dialog records with `MediaRecorder` (WebM/Opus in
 Chromium and Firefox, MP4/AAC in Safari, 32 kbit/s, 120 s at most), or takes
@@ -1260,7 +1287,14 @@ typed text, and calls `voice_parse_entry`. It holds the draft itself — the
 server stores nothing for the web — together with a request id minted when the
 draft arrived, so every press of the confirm button is the same submission.
 Each recording owns its chunks and its "discarded" flag, because a recorder
-stops asynchronously and a thrown-away one can finish after the next has begun.
+stops asynchronously and a thrown-away one can finish after the next has begun;
+a recording still being read when the dialog is closed or restarted is dropped.
+A save whose answer never arrived marks the draft `uncertain`: "Tahrirlash" and
+"Qayta aytish" are disabled until a press of the confirm button — the same
+submission — has settled it, because the grid and a new dictation would each
+submit the rows under a new id. The dialog takes the focus when it opens, keeps
+Tab inside itself, treats Escape as a tap beside it, and returns the focus to
+the button that opened it.
 
 **Keys.** `voiceFetch_` is the only place either key is used. It never throws
 and never logs; a provider's error text reaches the user through

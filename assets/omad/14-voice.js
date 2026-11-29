@@ -69,17 +69,63 @@ function setVoiceError(message, offerSettings) {
 
 // ------------------------------------------------------------- open / close
 
+/** What had the focus when the dialog opened, to hand it back on close. */
+let voiceOpener = null;
+
 function openVoiceEntry() {
     resetVoiceEntry();
     voiceEl('voiceText').value = '';
+    if (!voiceModalOpen()) voiceOpener = document.activeElement;
     voiceEl('voiceModal').classList.remove('hidden');
+    // Into the dialog: it says it is modal, so the keyboard has to be in it.
+    voiceEl('voiceRecordBtn').focus();
 }
 
 function closeVoiceEntry() {
     // A save in flight has already left; closing would hide its answer.
     if (voiceSaving) return;
+    const wasOpen = voiceModalOpen();
     resetVoiceEntry();
     voiceEl('voiceModal').classList.add('hidden');
+    if (wasOpen && voiceOpener && document.contains(voiceOpener) && typeof voiceOpener.focus === 'function') {
+        voiceOpener.focus();
+    }
+    voiceOpener = null;
+}
+
+/** Tab stays inside the open dialog, and Escape is a tap beside it. */
+function onVoiceModalKeydown(event) {
+    if (!voiceModalOpen()) return;
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        dismissVoiceEntry();
+        return;
+    }
+    if (event.key !== 'Tab') return;
+    const stops = Array.from(voiceEl('voiceModal').querySelectorAll('button, textarea, input, select, a[href]'))
+        .filter(el => !el.disabled && el.getClientRects().length > 0);
+    if (!stops.length) return;
+    const first = stops[0];
+    const last = stops[stops.length - 1];
+    const inside = voiceEl('voiceModal').contains(document.activeElement);
+    if (event.shiftKey && (!inside || document.activeElement === first)) {
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && (!inside || document.activeElement === last)) {
+        event.preventDefault();
+        first.focus();
+    }
+}
+
+/**
+ * A tap on the dimmed page around the dialog. It closes an idle dialog only:
+ * a recording under way, a request on its way and a draft waiting to be
+ * confirmed are all work a stray tap must not throw away. The close button
+ * still closes any of them.
+ */
+function dismissVoiceEntry() {
+    if (voiceRecorder || voiceBusy || voiceDraft) return;
+    closeVoiceEntry();
 }
 
 /** Back to the first step. A recording in progress is thrown away, not sent. */
@@ -238,13 +284,18 @@ async function onVoiceRecordingStopped(recorder, chunks, startedAt) {
         return;
     }
 
+    // Reading the recording takes a moment, and the dialog can be closed or
+    // started again in it. What was said into a dialog that is gone is not
+    // sent, and is not answered into the one that replaced it.
+    const seq = voiceSeq;
     let data;
     try {
         data = await voiceBlobToBase64(blob);
     } catch (error) {
-        setVoiceError("Yozuvni o'qib bo'lmadi. Qayta urinib ko'ring.");
+        if (seq === voiceSeq && voiceModalOpen()) setVoiceError("Yozuvni o'qib bo'lmadi. Qayta urinib ko'ring.");
         return;
     }
+    if (seq !== voiceSeq || !voiceModalOpen() || voiceRecorder) return;
     if (data.length > VOICE_MAX_AUDIO_BASE64) {
         setVoiceError('Yozuv juda uzun. Qisqaroq qilib ayting.');
         return;
@@ -352,6 +403,12 @@ function renderVoiceDraft() {
         : "Bu holicha saqlab bo'lmaydi va hech narsa saqlanmadi. «Tahrirlash» orqali tuzating yoki qayta ayting.";
 
     voiceEl('voiceConfirmBtn').disabled = !draft.canConfirm;
+    // After a save whose answer never arrived, the rows may be in the ledger.
+    // Both of these would make a second submission of them under a new id --
+    // the grid mints its own, and so does a new dictation -- so until a press
+    // of the confirm button (the same submission) has settled it, they wait.
+    voiceEl('voiceEditBtn').disabled = !!draft.uncertain;
+    voiceEl('voiceRetryBtn').disabled = !!draft.uncertain;
     voiceEl('voiceConfirmLabel').textContent = draft.entries.length > 1
         ? `${draft.entries.length} ta yozuvni tasdiqlash va saqlash`
         : 'Tasdiqlash va saqlash';
@@ -370,8 +427,8 @@ function voiceBulkEntry(entry) {
 function setVoiceSaveLock(locked) {
     voiceSaving = locked;
     ['voiceConfirmBtn', 'voiceEditBtn', 'voiceRetryBtn'].forEach(id => { voiceEl(id).disabled = locked; });
-    if (!locked && voiceDraft) voiceEl('voiceConfirmBtn').disabled = !voiceDraft.canConfirm;
     if (locked) voiceEl('voiceConfirmLabel').textContent = 'Saqlanmoqda…';
+    // Puts every button back the way the draft says, not simply "on".
     else if (voiceDraft) renderVoiceDraft();
 }
 
@@ -394,6 +451,9 @@ async function confirmVoiceDraft() {
             entries: draft.entries.map(voiceBulkEntry),
             includeDashboard: true
         });
+        // An answer, whichever it is, settles it: a refusal wrote nothing (a
+        // submission is all or nothing).
+        draft.uncertain = false;
         if (isSuccessResponse(answer)) {
             saved = { count: draft.entries.length, duplicate: !!answer.duplicate };
         } else {
@@ -403,7 +463,8 @@ async function confirmVoiceDraft() {
             setVoiceError(where + ((answer && answer.message) || 'Saqlanmadi.'));
         }
     } catch (error) {
-        setVoiceError("Tarmoq xatosi. «Tasdiqlash»ni yana bosing — yozuv ikki marta saqlanmaydi.");
+        draft.uncertain = true;
+        setVoiceError("Tarmoq xatosi: yozuv saqlangan bo'lishi ham mumkin. «Tasdiqlash»ni yana bosing — ikki marta saqlanmaydi.");
     } finally {
         setVoiceSaveLock(false);
     }
@@ -428,7 +489,7 @@ async function confirmVoiceDraft() {
  */
 function editVoiceDraft() {
     const draft = voiceDraft;
-    if (!draft || voiceSaving) return;
+    if (!draft || voiceSaving || draft.uncertain) return;
     closeVoiceEntry();
     switchTab('bulk');
 
@@ -489,7 +550,11 @@ function renderVoiceSettings(settings) {
         .forEach(([id, model, isDefault]) => {
             const input = voiceEl(id);
             if (!input) return;
-            if (document.activeElement !== input) input.value = isDefault ? '' : (model || '');
+            // Not over something the owner has typed and not yet saved: an
+            // answer that was already on its way would undo it.
+            if (document.activeElement !== input && input.dataset.dirty !== '1') {
+                input.value = isDefault ? '' : (model || '');
+            }
             if (model && isDefault) input.placeholder = model;
         });
 }
@@ -518,6 +583,8 @@ async function saveVoiceSettings() {
     voiceSettingsMessage('Bajarilmoqda...', false);
     try {
         const data = await callBackend(payload);
+        // Saved: what the server now holds is what the fields should show.
+        if (isSuccessResponse(data)) voiceModelInputs().forEach(input => { delete input.dataset.dirty; });
         if (data && data.settings) renderVoiceSettings(data.settings);
         voiceSettingsMessage(isSuccessResponse(data) ? 'Sozlamalar saqlandi.' : ((data && data.message) || 'Xatolik yuz berdi.'),
             !isSuccessResponse(data));
@@ -549,6 +616,15 @@ async function testVoiceSettings() {
 }
 
 // ------------------------------------------------------------- wiring
+
+function voiceModelInputs() {
+    return ['voiceSttModel', 'voiceParseModel'].map(voiceEl).filter(Boolean);
+}
+
+voiceModelInputs().forEach(input => {
+    input.addEventListener('input', () => { input.dataset.dirty = '1'; });
+});
+document.addEventListener('keydown', onVoiceModalKeydown);
 
 var switchTabBeforeVoice_ = switchTab;
 switchTab = function (name) {

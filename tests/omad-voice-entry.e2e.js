@@ -140,7 +140,10 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
     if (server) server.close();
   });
 
-  /** Opens the admin on the Yangi tab. `hold` keeps every bulk save in the air until released. */
+  /**
+   * Opens the admin on the Yangi tab. `hold` keeps every bulk save in the air
+   * until released; `lose: { count }` saves that many and drops their answers.
+   */
   async function openAdmin(options = {}) {
     const backend = options.backend || bootBackend(options);
     const submitted = [];
@@ -168,6 +171,13 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
 
       if (payload.action === 'create_transaction_bulk') {
         submitted.push(payload);
+        if (options.lose && options.lose.count > 0) {
+          // The save is done; its answer never reaches the page.
+          options.lose.count -= 1;
+          answered();
+          await route.abort('failed');
+          return;
+        }
         if (options.hold) {
           await new Promise(resolve => waiting.push(async () => { await fulfill(); resolve(); }));
           return;
@@ -280,6 +290,41 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
     }
   });
 
+  test('a stray tap beside the dialog closes it only when nothing would be lost', async () => {
+    const { page, context, backend, pageErrors } = await openAdmin();
+    const tapBeside = () => page.evaluate(() => document.getElementById('voiceModal').click());
+    try {
+      // Idle: the tap closes it, like every other dialog on the page.
+      await page.click('#tab-entry .voice-open-btn');
+      await page.waitForSelector('#voiceModal:not(.hidden)');
+      await tapBeside();
+      await page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+
+      // Recording: the tap is ignored and the recording goes on.
+      await page.click('#tab-entry .voice-open-btn');
+      await page.click('#voiceRecordBtn');
+      await page.waitForFunction(() => /To'xtatish/.test(document.getElementById('voiceRecordLabel').textContent));
+      await tapBeside();
+      assert.strictEqual(await page.isVisible('#voiceModal'), true);
+      assert.strictEqual(await page.getAttribute('#voiceRecordBtn', 'aria-pressed'), 'true');
+      await page.waitForTimeout(1000);
+      await page.click('#voiceRecordBtn');
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+      assert.strictEqual(backend.__heard.length, 1, 'what was said still arrived');
+
+      // A draft on screen: the tap is ignored, the close button is not.
+      await tapBeside();
+      assert.strictEqual(await page.isVisible('#voiceStepDraft'), true);
+      await page.click('#voiceModal [aria-label="Yopish"]');
+      await page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+
+      assert.strictEqual(storedRows(backend).length, 0);
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('pressing confirm again while the save is in the air is still one submission', async () => {
     const { page, context, backend, submitted, release } = await openAdmin({ hold: true });
     try {
@@ -330,11 +375,68 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
     }
   });
 
+  test('after a save whose answer was lost, only the same submission can be made again', async () => {
+    const backend = bootBackend();
+    const { page, context, submitted, alerts, pageErrors } = await openAdmin({ backend, lose: { count: 1 } });
+    try {
+      await dictateText(page, 'Alisherdan besh yuz dollar ijara oldim');
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+      await page.click('#voiceConfirmBtn');
+      await page.waitForSelector('#voiceError:not(.hidden)');
+
+      assert.strictEqual(storedRows(backend).length, 1, 'the row is in, whatever the page was told');
+      assert.match(await page.textContent('#voiceError'), /saqlangan bo'lishi ham mumkin/);
+      // The grid and a new dictation would each submit these rows under a new id.
+      assert.strictEqual(await page.isDisabled('#voiceEditBtn'), true);
+      assert.strictEqual(await page.isDisabled('#voiceRetryBtn'), true);
+      assert.strictEqual(await page.isDisabled('#voiceConfirmBtn'), false);
+      await page.evaluate(() => editVoiceDraft());
+      assert.strictEqual(await page.isVisible('#voiceStepDraft'), true, 'and not by calling it directly either');
+
+      await page.click('#voiceConfirmBtn');
+      await page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+
+      assert.strictEqual(submitted.length, 2);
+      assert.strictEqual(submitted[0].requestId, submitted[1].requestId);
+      assert.strictEqual(storedRows(backend).length, 1);
+      assert.deepStrictEqual(alerts, ['Bu yozuvlar allaqachon saqlangan.']);
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('the keyboard is taken into the dialog, kept in it, and given back', async () => {
+    const { page, context, pageErrors } = await openAdmin();
+    const focused = () => page.evaluate(() => document.activeElement && (document.activeElement.id || document.activeElement.className));
+    try {
+      await page.focus('#tab-entry .voice-open-btn');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#voiceModal:not(.hidden)');
+      assert.strictEqual(await focused(), 'voiceRecordBtn');
+
+      // Round the dialog and back, never out into the page behind it.
+      for (let i = 0; i < 8; i++) {
+        await page.keyboard.press('Tab');
+        assert.strictEqual(await page.evaluate(() => document.getElementById('voiceModal').contains(document.activeElement)), true);
+      }
+      await page.keyboard.press('Shift+Tab');
+      assert.strictEqual(await page.evaluate(() => document.getElementById('voiceModal').contains(document.activeElement)), true);
+
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+      assert.match(await focused(), /voice-open-btn/, 'focus returns to the button that opened it');
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('a draft with a problem cannot be confirmed; "Tahrirlash" moves it to the grid with no tenant guessed', async () => {
     const { page, context, backend, submitted } = await openAdmin({
       entries: [
         rentEntry({ object: 'Bobur Market', amount: 700000, currency: 'UZS' }),
-        { type: 'Expense', object: '', amount: 350000, currency: 'UZS', method: 'Bank', period: PERIOD, comment: 'svet' }
+        { type: 'Expense', object: 'Umumiy Bankdan', amount: 350000, currency: 'UZS', method: 'Bank', period: PERIOD, comment: 'svet' }
       ],
       note: 'Ijarachi nomi aniq emas.'
     });

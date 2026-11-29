@@ -984,7 +984,7 @@
       OVOZ BILAN KIRITISH. Uch bosqich: aytish (yoki yozish) → qoralama → tasdiqlash.
       Qoralama ko'rsatilguncha va "Tasdiqlash" bosilguncha hech narsa saqlanmaydi.
     -->
-    <div id="voiceModal" class="hidden ui-modal-backdrop" onclick="closeVoiceEntry()">
+    <div id="voiceModal" class="hidden ui-modal-backdrop" onclick="dismissVoiceEntry()">
         <div class="ui-modal" role="dialog" aria-modal="true" aria-labelledby="voiceModalTitle" onclick="event.stopPropagation()">
             <div class="ui-grabber"></div>
             <div class="ui-modal-header">
@@ -1006,7 +1006,7 @@
 
                     <div class="ui-divider my-4"></div>
                     <label class="ui-label" for="voiceText">Yoki matn bilan yozing</label>
-                    <textarea id="voiceText" rows="2" maxlength="1500" class="ui-input" placeholder="Aptekadan 1 mln ijara oldim, bankdan 350 ming svetga to'ladim"></textarea>
+                    <textarea id="voiceText" rows="2" maxlength="3000" class="ui-input" placeholder="Aptekadan 1 mln ijara oldim, bankdan 350 ming svetga to'ladim"></textarea>
                     <button type="button" id="voiceTextBtn" onclick="submitVoiceText()" class="ui-btn ui-btn-secondary ui-btn-block mt-2">
                         <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#sparkles"></use></svg>Tahlil qilish
                     </button>

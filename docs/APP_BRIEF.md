@@ -203,7 +203,7 @@ Cloudflare Pages (static HTML/JS)       Supabase Edge function `api`        Goog
 | `25_supabase_import.gs` | The move from Sheets: preview / copy + verify + switch / verify / rollback |
 | `26_property_store.gs` | Where the settings live: move Script Properties into `app_properties` (verified, ready marker last) and back; the Edge function's own `EDGE_*` rows stay in the database; `edgeServesGroup_` |
 | `27_database_backup.gs` | The nightly copy of the business tables into Google Sheets files in Drive (7 weekday + 12 monthly slots), and its health check |
-| `28_voice_entry.gs` | Voice entry: a dictated note (web recording, Telegram voice message or typed text) → speech-to-text (Gemini) → entries (Claude API) → a **draft** that is checked against the tenant list and the ledger validators and shown as a confirmation card; the two API keys as settings; the Telegram card and its two buttons. Writes only through `createTransactionBulk_`, only on confirmation |
+| `28_voice_entry.gs` | Voice entry: a dictated note becomes a **draft**. A recording (web microphone, Telegram voice message) goes speech-to-text (Gemini) → entries (Claude API) and needs both keys; typed text skips Gemini, goes straight to the Claude API and needs only that key. The draft is checked against the tenant list and the ledger validators and shown as a confirmation card; the two API keys as settings; the Telegram card and its two buttons. Writes only through `createTransactionBulk_`, only on confirmation |
 
 The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
 `index.ts` (HTTP, CORS, forwarding, the cron jobs, `?probe=1`),
@@ -247,8 +247,10 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   is pressed.** A draft with a problem (a tenant that is not on the list, an
   amount that could not be made out) cannot be confirmed; "Tahrirlash" moves it
   into the Ommaviy grid — with no object chosen for a row whose tenant was not
-  recognised — where it is finished by hand. The same flow exists in the bot
-  (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
+  recognised — where it is finished by hand. A tap beside the dialog closes it
+  only while it is idle: a recording, a request on its way and a draft waiting
+  for confirmation are closed by the ✕ button alone. The same flow exists in
+  the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
   🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
   card: the two API keys, the two model names, "Tekshirish"), 🗄️ Tizim (backups,
@@ -296,11 +298,26 @@ words it heard, each payment's fields, and two buttons — **✅ Tasdiqlash** an
 **❌ Bekor qilish** (callbacks `bot_ov_ok:<draft>` / `bot_ov_no:<draft>`).
 Only "Tasdiqlash" writes, through `createTransactionBulk_`, after which the
 card becomes "✅ Saqlandi" and each entry's ordinary report is queued for the
-group. A draft that cannot be saved as it stands is shown without buttons and
-never stored. Once the Claude API key is configured, a **typed** message of two
+group (a report that could not be queued is said on the card, not promised).
+A draft that cannot be saved as it stands is shown without buttons and never
+stored. **The card shows everything its button saves:** when the entries do not
+all fit whole in one Telegram message the draft is refused ("Xabar juda uzun")
+rather than offered; only the words that were heard may be shortened on a
+card, and no card is ever cut as finished text, which could end inside a tag
+and leave the owner with no card at all. The two buttons are decided under the
+script lock (`voiceClaimDraft_`), so pressed together they cannot both act:
+"Bekor qilish" during a confirmation that is writing cancels nothing and says
+so, and a press on a card that already says "Saqlandi" does nothing. A card
+whose draft has left the cache answers "nothing was saved" only when the ledger
+agrees (`voiceDraftWasSaved_` looks for the draft's request id); otherwise it
+says the draft was saved and must not be sent again. Once the Claude API key is
+configured, a **typed** message of two
 or more words (not a command, and only while no `/yangi` step is waiting for an
 answer) takes the same road without the speech step; before that, such text is
 ignored as it always was. Voice entry never touches the `/yangi` session.
+`Telegram_Debug_Log` keeps a command as typed and any other message text only
+as its length (`telegramLoggableText_`): free text is an amount, a comment or a
+whole dictated note, and the log is not a second, unconfirmed copy of the books.
 
 ### Telegram Mini App (`/mini`)
 Phone-first, three tabs: 💰 Omad (figures, tenant debt, recent entries, and the
@@ -395,10 +412,14 @@ any of them**:
 | `user_<username>` | 120/min | that signed-in user's own requests |
 
 A fifth bucket is the one exception to "a successful request never touches
-them": **`voice`, 20/min**, charged by every voice-entry parse, settings save
-and key test from the web and by every voice message or typed note in the bot.
-Each of those is a paid call to an outside API, so it is counted *because* it
-succeeds — after the gate, so a stranger cannot spend the allowance.
+them": **`voice`, 20/min**. It counts *admitted* requests, not successful or
+paid ones: every voice-entry parse, settings save and key test from the web,
+and every voice message or typed note in the bot, once it is past the checks
+that cost nothing. A settings save is counted though it calls no provider, and
+a parse that then fails is counted too; a bot message refused for missing keys
+or for an oversized recording is not. The reason for the bucket is that most
+of these end in a paid call to an outside API, so they are counted *because*
+they go ahead — after the gate, so a stranger cannot spend the allowance.
 
 This is the fix for the café incident. One shared bucket meant a stranger
 guessing keys — or a second tab — could throttle the till, and the 40/min
@@ -1167,8 +1188,15 @@ composes the message from data it already stored.
     given a tool or a way to write — the reader answers in a JSON schema and
     nothing else; (b) its answer is a suggestion: the object must be a
     configured tenant (matched exactly, or differing only in case and spacing,
-    and never when two fit) or one of the two expense buckets, the amount a
-    positive number, the period canonical, and the entry must pass
+    and never when two fit) or one of the two expense buckets **named as
+    such** (an expense with no object is one the reader could not attribute,
+    and is a problem — never booked to the general money by default), the
+    amount a positive number, the period canonical (no month said is the
+    current month; a month said in any other form, such as "noyabr", is a
+    problem and is not replaced by today's) and within twelve months of the
+    current one (`VOICE_MAX_PERIOD_DISTANCE`: further than that is far
+    likelier a misheard year than a payment, and a wrong year is the one
+    mistake a glance at the card does not catch), and the entry must pass
     `validateTransactionInput_` and `bulkTenantError_` — an entry that fails
     is shown as a problem, never repaired by guessing, and one bad entry
     blocks the whole card; (c) the card shows the words that were heard next
@@ -1360,15 +1388,22 @@ composes the message from data it already stored.
   names are settings precisely so a retired or renamed model is a field to
   edit, not a deploy.
 - **Voice entry knows ordinary incomes and expenses only.** A tenant-paid pair,
-  a correction and a cancellation are not dictated; the reader is told to say
-  so in its note. One note holds at most 10 payments, a recording at most
-  ~3 MB (180 s in Telegram, 120 s in the browser).
+  a correction, a cancellation, a cash↔bank transfer and a currency exchange
+  are not dictated: the reader's instructions tell it to produce no entry for
+  such a part and to say in its note that it is entered by hand — an
+  instruction to a model, not a guarantee, which is why the card and the
+  confirmation exist. One note holds at most 10 payments (an eleventh blocks
+  the whole card: the note is to be split) and 3 000 characters (a longer
+  transcript is refused whole, never read in part); a recording at most ~3 MB
+  (180 s in Telegram, 120 s in the browser).
 - **A voice-entry draft lives in the cache for six hours.** After that its
-  card answers "muddati o'tgan" and nothing is saved. On Apps Script,
-  `CacheService` may evict earlier; the effect is the same.
-- **The recording and the transcript leave the system.** The audio goes to
-  Google, the transcript and the tenant names to Anthropic, under the owner's
-  own API keys. On Google's free tier, requests may be used to improve Google's
+  card answers "muddati o'tgan" — and "nothing was saved" only after the
+  ledger has been asked. On Apps Script, `CacheService` may evict earlier; the
+  effect is the same.
+- **The recording, the transcript and the tenant names leave the system.**
+  The audio goes to Google together with the list of tenant names (so they are
+  spelt the app's way; always `store: false`, including on the retry), the
+  transcript and the same list to Anthropic, under the owner's own API keys. On Google's free tier, requests may be used to improve Google's
   products; the paid tier's are not.
 - **The Mini App has never been exercised on a real phone** — signed `initData`
   cannot be produced without the bot token. It is covered by integration and

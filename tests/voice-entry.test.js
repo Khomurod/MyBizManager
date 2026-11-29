@@ -112,7 +112,11 @@ function boot(options = {}) {
       if (url.indexOf('generativelanguage.googleapis.com') !== -1) return pick(script.gemini, url, params);
       if (url.indexOf('api.anthropic.com') !== -1) return pick(script.claude, url, params);
       if (url.indexOf('api.telegram.org/file/') !== -1) {
-        return { getResponseCode: () => 200, getContentText: () => '', getContent: () => VOICE_BYTES.slice() };
+        // Telegram serves a voice file as a plain byte stream.
+        return {
+          getResponseCode: () => 200, getContentText: () => '', getContent: () => VOICE_BYTES.slice(),
+          getHeaders: () => ({ 'Content-Type': 'application/octet-stream' })
+        };
       }
       if (url.indexOf('/getFile') !== -1) return json({ ok: true, result: { file_path: 'voice/file_7.oga' } });
       const method = url.split('/').pop();
@@ -143,9 +147,13 @@ function textUpdate(text, fromId = OWNER_ID) {
   return { message: { message_id: 1000 + updateSeq, chat: { id: fromId, type: 'private' }, from: { id: fromId }, text } };
 }
 
-function press(gas, data, fromId = OWNER_ID) {
+/** `shown` is the text the card under the button carries, as Telegram reports it back. */
+function press(gas, data, fromId = OWNER_ID, shown = '') {
   return gas.doPost(postEvent({
-    callback_query: { id: 'cb1', from: { id: fromId }, data, message: { message_id: 555, chat: { id: fromId, type: 'private' } } }
+    callback_query: {
+      id: 'cb1', from: { id: fromId }, data,
+      message: { message_id: 555, chat: { id: fromId, type: 'private' }, text: shown }
+    }
   }));
 }
 
@@ -250,8 +258,8 @@ test('confirming writes the entry once, through the bulk path', () => {
   assert.strictEqual(rows[0].Comment, 'ijara');
   assert.strictEqual(rows[0].Source, 'Telegram');
   assert.strictEqual(rows[0].Created_By, 'telegram_voice');
-  assert.ok([12000, 12500].includes(Number(rows[0].Rate_Used)), 'the rate is the ledger\'s own, frozen at the save');
-  assert.strictEqual(Number(rows[0].Amount_UZS), 500 * Number(rows[0].Rate_Used));
+  assert.strictEqual(Number(rows[0].Rate_Used), 12500, 'an income in dollars is frozen at the sell rate, by the ledger');
+  assert.strictEqual(Number(rows[0].Amount_UZS), 6250000);
   assert.ok(String(rows[0].Request_ID).indexOf('tgv_' + OWNER_ID + '_') === 0);
 
   const saved = lastEdit(gas);
@@ -273,6 +281,130 @@ test('pressing twice, or Telegram delivering the press twice, saves once', () =>
   });
   press(gas, confirm.callback_data);
 
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
+test('a press on a card that already says "saved" asks Telegram for nothing', () => {
+  const gas = boot();
+  const [confirm, cancel] = buttons(dictate(gas));
+  press(gas, confirm.callback_data);
+  const saved = lastEdit(gas);
+  const editsBefore = edits(gas).length;
+
+  // Telegram hands the card's own text back with the press, without the markup.
+  const shown = saved.text.replace(/<[^>]+>/g, '');
+  press(gas, confirm.callback_data, OWNER_ID, shown);
+  press(gas, cancel.callback_data, OWNER_ID, shown);
+
+  assert.strictEqual(edits(gas).length, editsBefore, 'the same text is not sent again');
+  assert.strictEqual(transactions(gas).length, 1, 'and a saved card is neither saved twice nor cancelled');
+  assert.strictEqual(draftKeys(gas).length, 1);
+});
+
+test('a card whose first confirmation was cut short is finished by the second', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm] = buttons(card);
+  press(gas, confirm.callback_data);
+  const editsBefore = edits(gas).length;
+
+  // The rows are in, but the card on the owner's screen still asks.
+  press(gas, confirm.callback_data, OWNER_ID, card.text.replace(/<[^>]+>/g, ''));
+
+  assert.strictEqual(edits(gas).length, editsBefore + 1);
+  assert.ok(lastEdit(gas).text.includes('Saqlandi'));
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
+const plain = text => text.replace(/<[^>]+>/g, '');
+const sends = gas => callsTo(gas, '/sendMessage').map(bodyOf);
+/** Puts the one stored draft into `state`, as a confirmation that is (or was) writing would have. */
+function setDraft(gas, patch) {
+  const [key] = draftKeys(gas);
+  gas.__cache[key] = JSON.stringify(Object.assign(JSON.parse(gas.__cache[key]), patch));
+}
+
+test('"cancel" pressed while the confirmation is writing cancels nothing and says so', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [, cancel] = buttons(card);
+  setDraft(gas, { state: 'saving', savingAt: Date.now() });
+  const editsBefore = edits(gas).length;
+
+  press(gas, cancel.callback_data, OWNER_ID, plain(card.text));
+
+  assert.strictEqual(edits(gas).length, editsBefore, 'the card is left for the confirmation to redraw');
+  assert.ok(sends(gas).pop().text.includes('hozir saqlanmoqda'));
+  assert.strictEqual(draftKeys(gas).length, 1, 'the draft the confirmation is saving is still there');
+  assert.ok(!edits(gas).some(edit => edit.text.includes('Bekor qilindi')), 'and nobody was told it was cancelled');
+});
+
+test('a confirmation that died is not a lock: the ledger says whether it wrote', () => {
+  const longAgo = Date.now() - 8 * 60 * 1000;
+
+  // It died before writing: the draft can be cancelled after all.
+  const unwritten = boot();
+  const first = dictate(unwritten);
+  setDraft(unwritten, { state: 'saving', savingAt: longAgo });
+  press(unwritten, buttons(first)[1].callback_data, OWNER_ID, plain(first.text));
+  assert.ok(lastEdit(unwritten).text.includes('Bekor qilindi'));
+  assert.strictEqual(transactions(unwritten).length, 0);
+
+  // It wrote and died before saying so: "cancel" finds the rows and shows them saved.
+  const written = boot();
+  const second = dictate(written);
+  press(written, buttons(second)[0].callback_data);
+  setDraft(written, { state: 'saving', savingAt: longAgo });
+  press(written, buttons(second)[1].callback_data, OWNER_ID, plain(second.text));
+  assert.ok(lastEdit(written).text.includes('Saqlandi'));
+  assert.ok(!lastEdit(written).text.includes('Bekor qilindi'));
+  assert.strictEqual(transactions(written).length, 1);
+  assert.strictEqual(JSON.parse(written.__cache[draftKeys(written)[0]]).state, 'saved');
+});
+
+test('a card whose draft is gone is not told "nothing was saved" when the ledger says otherwise', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  press(gas, buttons(card)[0].callback_data);
+  // The cache dropped the draft; the old card, never redrawn, still has its button.
+  draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
+
+  press(gas, buttons(card)[0].callback_data, OWNER_ID, plain(card.text));
+
+  assert.ok(lastEdit(gas).text.includes('allaqachon saqlangan'));
+  assert.ok(!lastEdit(gas).text.includes('qayta yuboring'), 'dictating it again would book it twice');
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
+test('a save that threw is "unknown", and the next press is the same submission', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const write = gas.createTransactionBulk_;
+  // The rows go in, and the answer is lost on the way back.
+  gas.createTransactionBulk_ = (doc, payload) => { write(doc, payload); throw new Error('timeout after the write'); };
+  press(gas, buttons(card)[0].callback_data);
+
+  const unsure = lastEdit(gas);
+  assert.ok(unsure.text.includes("Saqlangani noma'lum"));
+  assert.ok(!unsure.text.includes('Saqlanmadi:'), 'it does not claim the write failed');
+  assert.strictEqual(buttons(unsure).length, 2);
+
+  gas.createTransactionBulk_ = write;
+  press(gas, buttons(unsure)[0].callback_data, OWNER_ID, plain(unsure.text));
+  assert.ok(lastEdit(gas).text.includes('Saqlandi'));
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
+test('a report that could not be queued is said on the card, not promised', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  gas.enqueueLedgerReportsBatch_ = () => { throw new Error('queue unavailable'); };
+  press(gas, buttons(card)[0].callback_data);
+
+  const saved = lastEdit(gas);
+  assert.ok(saved.text.includes('Saqlandi'));
+  assert.ok(saved.text.includes("navbatga qo'yilmadi"));
+  assert.ok(!saved.text.includes('alohida yuboriladi'));
   assert.strictEqual(transactions(gas).length, 1);
 });
 
@@ -305,13 +437,13 @@ test('several payments in one note are one card and one submission', () => {
     script: {
       claude: claudeAnswer([
         rentEntry(),
-        { type: 'Expense', object: '', amount: 350000.4, currency: 'UZS', method: 'Bank', period: PERIOD, comment: 'svet' }
+        { type: 'Expense', object: 'Umumiy Naqd Puldan', amount: 350000.4, currency: 'UZS', method: 'Bank', period: PERIOD, comment: 'svet' }
       ])
     }
   });
   const card = dictate(gas);
   assert.ok(card.text.includes('1) ') && card.text.includes('2) '));
-  assert.ok(card.text.includes('Umumiy Bankdan'), 'an expense with no object comes out of the bucket its method names');
+  assert.ok(card.text.includes('Umumiy Bankdan'), 'a general expense comes out of the bucket its method names');
   assert.ok(card.text.includes('350 000 UZS'));
 
   press(gas, buttons(card)[0].callback_data);
@@ -358,7 +490,7 @@ test('fields outside what the ledger knows are brought back inside it', () => {
     script: {
       claude: claudeAnswer([{
         type: 'Refund', object: 'apteka', amount: 1200000.7, currency: 'EUR', method: 'Crypto',
-        period: 'noyabr', comment: '  ijara   uchun  ', extra: 'ignored'
+        period: '', comment: '  ijara   uchun  ', extra: 'ignored'
       }])
     }
   });
@@ -370,10 +502,33 @@ test('fields outside what the ledger knows are brought back inside it', () => {
   assert.strictEqual(entry.amount, 1200001);
   assert.strictEqual(entry.currency, 'UZS');
   assert.strictEqual(entry.method, 'Naqd');
-  assert.strictEqual(entry.period, PERIOD);
+  assert.strictEqual(entry.period, PERIOD, 'no month said is the current month');
   assert.strictEqual(entry.comment, 'ijara uchun');
   assert.strictEqual(entry.problem, '');
   assert.strictEqual(result.canConfirm, true);
+});
+
+test('a month the reader named but did not resolve is a problem, not the current month', () => {
+  const gas = boot({ script: { claude: claudeAnswer([rentEntry({ period: 'noyabr' }), rentEntry({ period: '2026-13' })]) } });
+  const result = gas.buildVoiceDraft_(gas.appDoc_(), { text: 'Alisherdan noyabr uchun besh yuz dollar oldim' });
+  assert.ok(result.entries[0].problem.includes('Davr aniqlanmadi: noyabr'));
+  assert.ok(result.entries[1].problem.includes('Davr aniqlanmadi'));
+  assert.strictEqual(result.canConfirm, false);
+});
+
+test('an expense the reader could not attribute is not booked to the general money', () => {
+  const gas = boot({
+    script: {
+      claude: claudeAnswer([
+        { type: 'Expense', object: '', amount: 200000, currency: 'UZS', method: 'Bank', period: PERIOD, comment: 'remont' }
+      ], 'Ikki ijarachi mos keldi.')
+    }
+  });
+  const card = dictate(gas);
+  assert.ok(card.text.includes('Chiqim kimga tegishli ekani aniqlanmadi'));
+  assert.ok(!card.text.includes('Umumiy Bankdan'));
+  assert.strictEqual(buttons(card).length, 0);
+  assert.strictEqual(draftKeys(gas).length, 0);
 });
 
 test('an income into an expense bucket is refused', () => {
@@ -398,6 +553,95 @@ test('more payments than one note may hold are cut, and the card says so', () =>
   const result = gas.buildVoiceDraft_(gas.appDoc_(), { text: "o'n to'rtta to'lov bor edi bugun" });
   assert.strictEqual(result.entries.length, 10);
   assert.ok(result.note.includes('10 ta'));
+  assert.ok(result.note.includes('oxirgi 4 tasi olinmadi'), 'how many were left out is said in numbers');
+  assert.strictEqual(result.canConfirm, false, 'the part nobody checked is missing, so the rest is not offered');
+
+  const exactly = boot({ script: { claude: claudeAnswer(many.slice(0, 10)) } });
+  const whole = exactly.buildVoiceDraft_(exactly.appDoc_(), { text: "o'nta to'lov bor edi bugun" });
+  assert.strictEqual(whole.entries.length, 10);
+  assert.strictEqual(whole.canConfirm, true, 'ten is a note; eleven is two');
+});
+
+test('a month more than a year from today is a question, not an entry', () => {
+  const shift = months => {
+    const [year, month] = PERIOD.split('-').map(Number);
+    const index = year * 12 + (month - 1) + months;
+    return `${Math.floor(index / 12)}-${String(index % 12 + 1).padStart(2, '0')}`;
+  };
+  const gas = boot({
+    script: { claude: claudeAnswer([
+      rentEntry({ period: shift(-12) }), rentEntry({ period: shift(12) }),
+      rentEntry({ period: shift(-13) }), rentEntry({ period: shift(120) })
+    ]) }
+  });
+  const result = gas.buildVoiceDraft_(gas.appDoc_(), { text: 'Alisherdan besh yuz dollar ijara oldim' });
+
+  assert.strictEqual(result.entries[0].problem, '', 'a year back is a late payment');
+  assert.strictEqual(result.entries[1].problem, '', 'a year ahead is an advance');
+  assert.ok(result.entries[2].problem.includes('juda uzoq'));
+  assert.ok(result.entries[3].problem.includes('juda uzoq'), 'a misheard year is not offered for confirmation');
+  assert.strictEqual(result.canConfirm, false);
+});
+
+/** Every tag that opens closes, and nothing is left half-written. */
+function assertWholeMarkup(text) {
+  assert.ok(text.length <= 3500, 'within what Telegram is sent: ' + text.length);
+  assert.strictEqual((text.match(/<b>/g) || []).length, (text.match(/<\/b>/g) || []).length);
+  assert.strictEqual((text.match(/<i>/g) || []).length, (text.match(/<\/i>/g) || []).length);
+  assert.ok(!/&(?!amp;|lt;|gt;|quot;)/.test(text), 'no bare or truncated entity');
+  assert.ok(!/<(?!\/?[bi]>)/.test(text), 'no bare or truncated tag');
+}
+
+test('a long note keeps every entry whole on its card; only the words heard are shortened', () => {
+  const comment = 'noyabr oyi ijarasi <qisman> & qolgani keyingi hafta';
+  const three = [rentEntry({ amount: 101, comment }), rentEntry({ amount: 102, comment }), rentEntry({ amount: 103, comment })];
+  const heard = 'Alisherdan <ijara> & '.repeat(140).trim();
+  const gas = boot({ script: { gemini: geminiAnswer(heard), claude: claudeAnswer(three) } });
+  const card = dictate(gas);
+
+  assertWholeMarkup(card.text);
+  assert.strictEqual(buttons(card).length, 2);
+  assert.ok(card.text.includes('…»'), 'the transcript is the part that gave way');
+  const shownComment = 'noyabr oyi ijarasi &lt;qisman&gt; &amp; qolgani keyingi hafta';
+  assert.strictEqual(card.text.split(shownComment).length - 1, 3, 'every comment is on the card in full');
+
+  press(gas, buttons(card)[0].callback_data);
+  assert.strictEqual(transactions(gas).length, 3);
+  assertWholeMarkup(lastEdit(gas).text);
+});
+
+test('entries that cannot all be shown whole are not offered for confirmation', () => {
+  const longComment = '<b>&</b> '.repeat(40).slice(0, 300);
+  const many = [];
+  for (let i = 0; i < 10; i++) many.push(rentEntry({ amount: 100 + i, comment: longComment }));
+  const gas = boot({ script: { claude: claudeAnswer(many) } });
+  const card = dictate(gas);
+
+  assert.ok(card.text.includes('Xabar juda uzun'));
+  assert.ok(card.text.includes('hech narsa saqlanmadi'));
+  assert.strictEqual(buttons(card).length, 0, 'no button saves what the card could not show');
+  assert.strictEqual(draftKeys(gas).length, 0);
+  assert.strictEqual(transactions(gas).length, 0);
+});
+
+test('a card that cannot be confirmed anyway is shortened rather than lost', () => {
+  const longComment = '<b>&</b> '.repeat(40).slice(0, 300);
+  const many = [];
+  for (let i = 0; i < 10; i++) many.push(rentEntry({ amount: 100 + i, object: i ? 'Alisher Salon' : 'Nomalum', comment: longComment }));
+  const gas = boot({ script: { claude: claudeAnswer(many) } });
+  const card = dictate(gas);
+
+  assert.ok(card.text.includes("Saqlab bo'lmaydi"));
+  assertWholeMarkup(card.text);
+  assert.strictEqual(buttons(card).length, 0);
+});
+
+test('a recording that comes out longer than a note may be is refused whole, not read in part', () => {
+  const gas = boot({ script: { gemini: geminiAnswer('Aptekadan bir million oldim '.repeat(120)) } });
+  const card = dictate(gas);
+  assert.ok(card.text.includes('juda uzun'));
+  assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 0, 'the reader never sees the first half of it');
+  assert.strictEqual(draftKeys(gas).length, 0);
 });
 
 // ------------------------------------------------------- when a service fails
@@ -437,6 +681,7 @@ test('the listener is asked again in the plainest form when it refuses an option
       gemini: (url, params) => {
         asked += 1;
         const body = JSON.parse(params.payload);
+        assert.strictEqual(body.store, false, 'a recording is never sent in a form the service keeps');
         return body.generation_config
           ? json({ error: { code: 400, message: 'Unknown field: generation_config' } }, 400)
           : geminiAnswer('Aptekadan bir million oldim');
@@ -560,6 +805,19 @@ test('a typed note takes the same road, without the listener', () => {
   assert.strictEqual(transactions(gas).length, 0);
 });
 
+test('a typed note is not copied into the debug log; a command still is', () => {
+  const gas = boot();
+  const note = 'Aptekadan bir million ijara oldim';
+  gas.doPost(postEvent(textUpdate(note)));
+  gas.doPost(postEvent(textUpdate('/yangi')));
+
+  const log = gas.__spreadsheet.getSheetByName('Telegram_Debug_Log').getDataRange().getValues()
+    .map(row => row.join(' ')).join('\n');
+  assert.ok(!log.includes(note), 'the log is not a second, unconfirmed copy of the books');
+  assert.ok(log.includes(`[${note.length} belgi]`));
+  assert.ok(log.includes('/yangi'));
+});
+
 test('commands, single words and text typed without a key are left alone', () => {
   const gas = boot();
   for (const text of ['/start', 'salom', '500000', '/boshqa buyruq matni']) gas.doPost(postEvent(textUpdate(text)));
@@ -646,15 +904,24 @@ test('audio that is not audio, or far too much of it, is refused before it is se
 });
 
 test('parsing is rate limited: each call is a paid one', () => {
-  const gas = boot();
-  let refused = 0;
-  for (let i = 0; i < 25; i++) {
-    // The admin key has a ceiling of its own, lower than this one.
-    Object.keys(gas.__cache).filter(k => k.indexOf('rl_auth_key') === 0).forEach(k => { delete gas.__cache[k]; });
-    if (post(gas, { action: 'voice_parse_entry', text: 'Aptekadan 1 mln oldim' }).status === 'error') refused += 1;
-  }
-  assert.strictEqual(refused, 5);
-  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 20);
+  const burst = () => {
+    const gas = boot();
+    let refused = 0;
+    for (let i = 0; i < 25; i++) {
+      // The admin key has a ceiling of its own, lower than this one.
+      Object.keys(gas.__cache).filter(k => k.indexOf('rl_auth_key') === 0).forEach(k => { delete gas.__cache[k]; });
+      if (post(gas, { action: 'voice_parse_entry', text: 'Aptekadan 1 mln oldim' }).status === 'error') refused += 1;
+    }
+    const windows = Object.keys(gas.__cache).filter(k => k.indexOf('rl_voice') === 0).length;
+    return { gas, refused, windows };
+  };
+  // The limit is per clock minute. A burst that happened to straddle one is
+  // counted in two windows and proves nothing, so it is simply made again.
+  let run = burst();
+  if (run.windows > 1) run = burst();
+  assert.strictEqual(run.windows, 1);
+  assert.strictEqual(run.refused, 5);
+  assert.strictEqual(callsTo(run.gas, 'anthropic.com').length, 20);
 });
 
 // ---------------------------------------------------------------- settings
@@ -710,6 +977,20 @@ test('a value that is not a key is refused and nothing is stored', () => {
     assert.strictEqual(post(gas, Object.assign({ action: 'save_voice_settings' }, body)).status, 'error', JSON.stringify(body));
   }
   assert.ok(!gas.__properties.ANTHROPIC_API_KEY);
+});
+
+test('a Gemini key is not judged by its shape: the service is the judge', () => {
+  const gas = boot({ properties: { VOICE_STT_API_KEY: '' } });
+  // Google issues keys in more than one form; one of them has a dot in it.
+  const dotted = 'AQ.fake-authorization-key_for-tests-0123456789';
+  const saved = post(gas, { action: 'save_voice_settings', sttKey: '  ' + dotted + '  ' });
+  assert.strictEqual(saved.status, 'success');
+  assert.strictEqual(gas.__properties.VOICE_STT_API_KEY, dotted);
+  assert.strictEqual(saved.settings.sttKeyTail, '6789');
+  assert.ok(!JSON.stringify(saved).includes(dotted));
+
+  // What cannot travel in a header is still kept out.
+  assert.strictEqual(post(gas, { action: 'save_voice_settings', sttKey: 'a key with spaces in it, twenty+' }).status, 'error');
 });
 
 test('neither key is ever written to a sheet or a log', () => {

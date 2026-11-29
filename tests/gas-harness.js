@@ -578,10 +578,20 @@ function installEdgeRuntime(sandbox, supabase, cacheStore, options) {
       text: String(response.getContentText() || ''),
       headers: typeof response.getHeaders === 'function' ? (response.getHeaders() || {}) : {}
     };
-    // A stub that answers with bytes is a file: recorded the way index.ts
-    // records one, so the shim's getContent() is what the test exercises.
-    if (typeof response.getContent === 'function') {
+    // A file is recorded the way index.ts records one -- a successful answer
+    // whose content type says "bytes" (isBinaryContent there) -- so the shim's
+    // getContent() is what the test exercises, and an answer the production
+    // function would read as text is read as text here too.
+    let contentType = '';
+    for (const name of Object.keys(recorded.headers)) {
+      if (name.toLowerCase() === 'content-type') contentType = String(recorded.headers[name]);
+    }
+    const type = contentType.split(';')[0].trim().toLowerCase();
+    const binary = type === 'application/octet-stream' || type === 'application/ogg' ||
+      type.startsWith('audio/') || type.startsWith('video/') || type.startsWith('image/');
+    if (recorded.code >= 200 && recorded.code < 300 && binary && typeof response.getContent === 'function') {
       recorded.base64 = Buffer.from(Array.from(response.getContent()).map(b => b & 0xff)).toString('base64');
+      recorded.text = '';
     }
     return recorded;
   };

@@ -218,6 +218,14 @@ function extractTelegramFromId_(update) {
   return "";
 }
 
+/** What the debug log keeps of a message's text: a command whole, the rest as a length. */
+function telegramLoggableText_(text) {
+  var value = String(text === undefined || text === null ? "" : text);
+  if (!value) return "";
+  if (value.charAt(0) === "/") return value.slice(0, 60);
+  return "[" + value.length + " belgi]";
+}
+
 function handleOmadTelegramUpdate_(update, doc, configSheet) {
   var callback = update.callback_query;
   var message = update.message;
@@ -227,11 +235,15 @@ function handleOmadTelegramUpdate_(update, doc, configSheet) {
   var cache = CacheService.getScriptCache();
   // Session key is bound to the authorized user, not just the chat.
   var key = "yangi_" + fromId;
-  debugLog_(doc, "telegram_update_received", JSON.stringify({ chatId: chatId, fromId: fromId, chatType: chatType, text: message && message.text, callback: callback && callback.data }));
+  // A command is logged as typed; anything else only by its length. Free text
+  // is an amount, a comment or -- since voice entry -- a whole dictated note,
+  // and the debug log is not a second, unconfirmed copy of the books.
+  var loggedText = telegramLoggableText_(message && message.text);
+  debugLog_(doc, "telegram_update_received", JSON.stringify({ chatId: chatId, fromId: fromId, chatType: chatType, text: loggedText, callback: callback && callback.data }));
 
   // The reporting group receives reports only - never accepts transaction entry.
   if (chatType !== "private") {
-    debugLog_(doc, "telegram_non_private_ignored", JSON.stringify({ chatId: chatId, chatType: chatType, text: message && message.text, callback: callback && callback.data }));
+    debugLog_(doc, "telegram_non_private_ignored", JSON.stringify({ chatId: chatId, chatType: chatType, text: loggedText, callback: callback && callback.data }));
     return okHtmlOutput_();
   }
 
