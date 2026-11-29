@@ -375,7 +375,10 @@ group report. A reply to a card whose draft is gone, and a tap on a pick button
 whose draft is gone, change nothing and do not say to send the note again (the
 card may have been replaced by one that was saved). A pick points its card at
 the new draft inside the swap (`vcard_`), so a late "Tasdiqlash" or "Bekor
-qilish" of the draft it replaced leaves the card as it is too.
+qilish" of the draft it replaced leaves the card as it is too, while that
+pointer lives: it has the draft's six-hour lifetime, and a press whose pointer
+has run out is settled as an expired card (a decision: otherwise no expired
+card could be settled).
 A voice message whose "heard once" mark cannot be read or taken is not
 processed: nothing paid is started, and the owner is told the message could
 not be checked, that an earlier card for it may exist, and to look at that
