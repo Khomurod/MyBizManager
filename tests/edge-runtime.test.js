@@ -99,6 +99,48 @@ test('the asynchronous loop gives the same answer', async () => {
   assert.deepStrictEqual(log.sort(), ['a', 'b', 'deferred:cache']);
 });
 
+test('what was cached under the lock is stored before the lock is given back', async () => {
+  // A claim written under the script lock (the Telegram voice path's "seen"
+  // and "saving" marks) must be in app_cache before the next holder can read
+  // it: on Apps Script a cache write is immediate, and the code relies on it.
+  for (const release of [
+    { key: 'POST https://db.example/rest/v1/rpc/mbm_unlock\n{"p_owner":"x_1"}' },
+    { key: 'POST https://db.example/rest/v1/rpc/mbm_apply\n{"ops":[{"op":"unlock","owner":"x_1"}]}' }
+  ]) {
+    const log = [];
+    const out = await executor.run({
+      makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+      invoke: G => {
+        G.io('POST https://db.example/rest/v1/rpc/mbm_lock\n{}', { name: 'lock' });
+        G.defer('POST app_cache', { name: 'claim' });
+        G.io(release.key, { name: 'release' });
+        return 'done';
+      },
+      perform: request => { log.push('start:' + request.name); return { code: 200, text: '{}' }; },
+      performDeferred: requests => new Promise(resolve => setTimeout(() => {
+        requests.forEach(r => log.push('stored:' + r.name));
+        resolve();
+      }, 20))
+    });
+    assert.strictEqual(out.result, 'done');
+    assert.deepStrictEqual(log, ['start:lock', 'stored:claim', 'start:release'], release.key);
+  }
+});
+
+test('a cache write before any other I/O still goes out beside it, not before it', async () => {
+  const log = [];
+  await executor.run({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => { G.defer('POST app_cache', { name: 'summary' }); G.io('GET rows', { name: 'read' }); return 1; },
+    perform: request => { log.push('start:' + request.name); return 'x'; },
+    performDeferred: requests => new Promise(resolve => setTimeout(() => {
+      requests.forEach(r => log.push('stored:' + r.name));
+      resolve();
+    }, 20))
+  });
+  assert.deepStrictEqual(log, ['start:read', 'stored:summary'], 'only a release waits for the cache');
+});
+
 test('a run that asks for something else than the first run did is refused, not guessed', () => {
   let flip = false;
   assert.throws(() => executor.runSync({

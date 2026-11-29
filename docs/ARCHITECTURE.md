@@ -359,7 +359,8 @@ Café actions additionally accept the café roles described in the permissions s
 | `create_transaction_batch` / `create_transaction` / `correct_transaction` / `cancel_transaction` / `list_transactions` / `get_transaction` / `get_transaction_history` | **yes** | Append-only V2 ledger actions. New multi-line web entries use the batch action; edits deliberately keep the single-row correction/cancel path |
 | `create_transaction_bulk` | **yes** | Many business actions in one submission. Routed through `isLedgerAction_` like the batch action, so it inherits the same role list |
 | `voice_parse_entry` | **yes** | `{ text }` or `{ audio: { mime, data } }` (base64) → `{ transcript, entries, note, canConfirm }`. **Writes nothing**; the page saves a confirmed draft with `create_transaction_bulk`. Rate limited (`voice`, 20/min) |
-| `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The test reads each provider's model description, which costs nothing |
+| `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The Claude key must look like `sk-ant-…`; the Gemini key only has to be 8–512 visible ASCII characters (what a header can carry) — Google issues several shapes, and "Tekshirish" is the judge. The test reads each provider's model description, which costs nothing |
+| `check_voice_save` | **yes** | `{ requestId: "wv_…" }` → `{ saved }`: whether the ledger holds rows of that web submission, read under the script lock. Asked by the dialog after a save whose answer was lost. Not rate limited (it spends nothing outside) |
 | `get_tasks` (**POST only**) / `save_task` / `cancel_task` / `pause_routine` / `resume_routine` / `skip_occurrence` / `complete_occurrence` / `reopen_occurrence` | **yes** | The task board — reads included; see [TASKS.md](TASKS.md) |
 | `mini_home` / `mini_omad` / `mini_cafe` / `mini_tasks` | initData | Mini App reads — server-computed summaries |
 | `mini_save_transaction` / `mini_tenant_paid` / `mini_bulk_entry` / `mini_task_action` | initData | Mini App writes, through the shared implementations. Attribution fields come from the verified identity, never from the request |
@@ -1112,8 +1113,12 @@ method, headers, body); a run that asks for something else at the same point
 is a divergence and fails the request rather than guessing. The clock,
 `Math.random` and generated UUIDs are recorded the same way. Calls that do
 not affect the answer (`deferred`: the inline Telegram drain after a save)
-are performed after the answer is built. A lease a failed run still held is
-released (`leasesLeftHeld` → `mbm_unlock`).
+are performed after the answer is built. A deferred cache write otherwise
+travels beside the next real call, with one exception: a call that gives the
+lease back (`mbm_unlock`, or an `mbm_apply` carrying the `unlock` op —
+`releasesLease`) waits until the cache writes before it are stored, so what
+was written under the lock is visible to the next holder. A lease a failed run
+still held is released (`leasesLeftHeld` → `mbm_unlock`).
 
 `lib/gas-shims.js` provides the services: `UrlFetchApp` (`fetch`, `fetchAll`
 in parallel, `muteHttpExceptions`, Apps Script's exception texts),
@@ -1260,24 +1265,35 @@ card is edited, and the queue is drained.
 
 What a press does is decided by `voiceClaimDraft_` under the script lock, so
 the two buttons cannot both act on a pending draft. The draft's `state` moves
-`pending` → `saving` (with `savingAt`) → `saved`; a refused save puts it back
-to `pending` and leaves the card and both buttons, a save that *threw* leaves
-the claim in place and says "Saqlangani noma'lum" (the next confirm is the same
-submission). Cancel removes a `pending` draft only: during `saving` it answers
+`pending` → `saving` (with `savingAt` and `savingBy`, the claim's maker) →
+`saved`; a refused save puts it back to `pending` (`voiceReleaseClaim_`, only
+if the claim is still its own: a second confirm let through beside a running
+one has none to give back) and leaves the card and both buttons, a save that
+*threw* leaves the claim in place and says "Saqlangani noma'lum" (the next
+confirm is the same submission). Before a refusal is shown, the ledger is
+asked: the bulk validates entries before it looks for its own rows, so a retry
+can be refused over rows an earlier attempt wrote, and those make the card
+"Saqlandi" (`saved_earlier`, no report queued: whether the first attempt
+queued one is unknown). Cancel removes a `pending` draft only: during `saving` it answers
 "hozir saqlanmoqda" and touches nothing, and a saved draft cannot be cancelled
 from the card (that is a cancellation in Tarix, with its own record). A
 `saving` claim older than `VOICE_SAVING_STALE_MS` (7 min, longer than either
 runtime lets an execution live) belonged to a confirmation that died, and
 `voiceDraftWasSaved_` — a scan of the ledger's `Request_ID` column for the
 draft's base — says whether it wrote. The same lookup answers a press on a
-card whose draft is gone. A press on a card whose text already begins "✅"
+card whose draft is gone; its "no" is said as "not in the ledger, look in
+Tarix", never as "nothing was saved", since a confirmation still writing is
+not in the ledger yet. A press on a card whose text already begins "✅"
 sends nothing — Telegram refuses an edit that changes nothing, and
 `telegramFetch_` records every refusal for the health page.
 
 `voiceCardFits_` is asked before a draft is stored: every entry, whole, must
 fit in `TELEGRAM_MAX_TEXT_LENGTH` less `VOICE_CARD_RESERVE`, or the draft is
 refused. `buildVoiceCardText_` then shortens only the transcript on such a
-card; on a card that was never confirmable it may shorten comments as well.
+card, and the line a later state adds (`extra`) is cut to
+`VOICE_CARD_EXTRA_LIMIT` (300) *as escaped* (`voiceEscapedWithin_`), inside
+the reserve; only a `blocked` card, which never had a button, may shorten
+comments as well.
 Either way the text is shortened before it is escaped and assembled — finished
 HTML is never sliced.
 
@@ -1290,9 +1306,14 @@ Each recording owns its chunks and its "discarded" flag, because a recorder
 stops asynchronously and a thrown-away one can finish after the next has begun;
 a recording still being read when the dialog is closed or restarted is dropped.
 A save whose answer never arrived marks the draft `uncertain`: "Tahrirlash" and
-"Qayta aytish" are disabled until a press of the confirm button — the same
-submission — has settled it, because the grid and a new dictation would each
-submit the rows under a new id. The dialog takes the focus when it opens, keeps
+"Qayta aytish" are disabled until it is settled, because the grid and a new
+dictation would each submit the rows under a new id. A success settles it. A
+refusal does not by itself — the retry can be refused over rows the lost
+attempt wrote — so the page asks `check_voice_save`: saved closes the dialog
+as "allaqachon saqlangan", not there clears `uncertain`, no answer keeps it.
+The close button asks the same question before it forgets the draft's request
+id; when nobody can answer, the first press says so (look in Tarix) and only
+a second press closes. The dialog takes the focus when it opens, keeps
 Tab inside itself, treats Escape as a tap beside it, and returns the focus to
 the button that opened it.
 

@@ -249,7 +249,10 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   into the Ommaviy grid — with no object chosen for a row whose tenant was not
   recognised — where it is finished by hand. A tap beside the dialog closes it
   only while it is idle: a recording, a request on its way and a draft waiting
-  for confirmation are closed by the ✕ button alone. The same flow exists in
+  for confirmation are closed by the ✕ button alone. After a save whose answer
+  was lost, neither a refusal of the retry nor the ✕ button is taken to mean
+  "not saved": the page asks the ledger (`check_voice_save`) first, and says
+  "allaqachon saqlangan" when the rows are there. The same flow exists in
   the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
   🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
@@ -307,10 +310,19 @@ card, and no card is ever cut as finished text, which could end inside a tag
 and leave the owner with no card at all. The two buttons are decided under the
 script lock (`voiceClaimDraft_`), so pressed together they cannot both act:
 "Bekor qilish" during a confirmation that is writing cancels nothing and says
-so, and a press on a card that already says "Saqlandi" does nothing. A card
-whose draft has left the cache answers "nothing was saved" only when the ledger
-agrees (`voiceDraftWasSaved_` looks for the draft's request id); otherwise it
-says the draft was saved and must not be sent again. Once the Claude API key is
+so, and a press on a card that already says "Saqlandi" does nothing. The
+claim a confirmation makes (`saving`, with `savingBy`) is given back only by
+the confirmation that made it: a second press let through beside it, if
+refused, leaves it standing. A refusal is not trusted to mean "not saved" when
+an earlier attempt may have written: the ledger is asked, and rows already
+there turn the card into "Saqlandi" ("Avvalgi urinishda saqlangan"). A card
+whose draft has left the cache is never told "nothing was saved": the ledger
+is asked (`voiceDraftWasSaved_` looks for the draft's request id), rows there
+make it "already saved, do not send again", and no rows make it "not in the
+ledger — look in Tarix before sending it again", because a confirmation still
+writing is not in the ledger yet either. A line a later state adds above the
+entries ("Saqlanmadi: …") is held to 300 characters as sent, escaping
+included, so a card with a button never shows a shortened comment. Once the Claude API key is
 configured, a **typed** message of two
 or more words (not a command, and only while no `/yangi` step is waiting for an
 answer) takes the same road without the speech step; before that, such text is
@@ -449,7 +461,8 @@ Rules that must not be weakened:
   draft is stored under the id of the person who dictated it, so nobody else's
   press can find it.
 - **The voice actions are `omad_admin` only** (`voice_parse_entry`,
-  `get_voice_settings`, `save_voice_settings`, `test_voice_settings`). The
+  `get_voice_settings`, `save_voice_settings`, `test_voice_settings`,
+  `check_voice_save`). The
   Mini App has none of them: there the phone's own voice message to the bot is
   the way.
 
@@ -816,6 +829,10 @@ draft waiting for its button — `vdraft_<user>_<draft>`, six hours — and the
 `voice_seen_<chat>_<message>` marker that makes a re-delivered voice message
 heard once) are
 `app_cache` rows; display summaries are never cached by the Edge function.
+A cache write is deferred to go out beside the next I/O, **except that the
+lease is never released before the cache writes made under it are stored**
+(`releasesLease` in `executor.js`): a claim made under the lock must be there
+for the next holder, as it is on Apps Script.
 
 ## 8. Integrations
 
@@ -1397,9 +1414,14 @@ composes the message from data it already stored.
   transcript is refused whole, never read in part); a recording at most ~3 MB
   (180 s in Telegram, 120 s in the browser).
 - **A voice-entry draft lives in the cache for six hours.** After that its
-  card answers "muddati o'tgan" — and "nothing was saved" only after the
-  ledger has been asked. On Apps Script, `CacheService` may evict earlier; the
-  effect is the same.
+  card answers "muddati o'tgan", with what the ledger says about it. On Apps
+  Script, `CacheService` may evict earlier; the effect is the same.
+- **The two runtimes do not share a cache.** Apps Script's `CacheService` and
+  the Edge function's `app_cache` are separate, so a voice message Telegram
+  re-delivers at the moment the `telegram` group is switched between them can
+  be heard by both, and a card made by one is "expired" on the other (the
+  ledger lookup still answers it). The switch is a one-off; nothing else is
+  affected.
 - **The recording, the transcript and the tenant names leave the system.**
   The audio goes to Google together with the list of tenant names (so they are
   spelt the app's way; always `store: false`, including on the retry), the

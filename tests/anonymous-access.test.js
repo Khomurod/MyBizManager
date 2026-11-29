@@ -196,7 +196,7 @@ test('a wrong key fails everywhere a right one would work', () => {
     // Voice entry: each of these would spend the owner's API credit, or store a key.
     { action: 'voice_parse_entry', text: 'Aptekadan 1 mln ijara oldim' }, { action: 'get_voice_settings' },
     { action: 'save_voice_settings', anthropicKey: 'sk-ant-api03-FakeKeyForTestsOnly_0123456789abcdef' },
-    { action: 'test_voice_settings' }
+    { action: 'test_voice_settings' }, { action: 'check_voice_save', requestId: 'wv_1764400000000_abc123' }
   ];
 
   everything.forEach(body => {

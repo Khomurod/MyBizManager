@@ -395,6 +395,103 @@ test('a save that threw is "unknown", and the next press is the same submission'
   assert.strictEqual(transactions(gas).length, 1);
 });
 
+/** Leaves only the first tenant configured, as if the second were removed after the card was made. */
+function removeSecondTenant(gas) {
+  const config = gas.__spreadsheet.getSheetByName('System_Config');
+  const values = config.getDataRange().getValues();
+  const row = values.findIndex(r => r[0] === 'Omad_Tenants');
+  config.getRange(row + 1, 2).setValue(JSON.stringify([TENANTS[0]]));
+}
+
+test('a confirmation let through beside one still writing cannot give that one\'s claim back', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm, cancel] = buttons(card);
+  // The first press holds the claim and is still writing when the second comes.
+  setDraft(gas, { state: 'saving', savingAt: Date.now(), savingBy: 'the-first-press' });
+  removeSecondTenant(gas);
+
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  assert.ok(lastEdit(gas).text.includes('Saqlanmadi'), 'the second press was refused');
+  const draft = JSON.parse(gas.__cache[draftKeys(gas)[0]]);
+  assert.strictEqual(draft.state, 'saving', 'and the first press still holds its claim');
+  assert.strictEqual(draft.savingBy, 'the-first-press');
+
+  // So "cancel" still cannot pull the draft out from under the first press.
+  press(gas, cancel.callback_data, OWNER_ID, plain(card.text));
+  assert.ok(sends(gas).pop().text.includes('hozir saqlanmoqda'));
+  assert.strictEqual(draftKeys(gas).length, 1);
+});
+
+test('a press refused over rows an earlier attempt already wrote says they are saved', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const write = gas.createTransactionBulk_;
+  gas.createTransactionBulk_ = (doc, payload) => { write(doc, payload); throw new Error('timeout after the write'); };
+  press(gas, buttons(card)[0].callback_data);
+  gas.createTransactionBulk_ = write;
+  const unsure = lastEdit(gas);
+
+  // The bulk checks the entries before it looks for its own rows: this retry
+  // is refused although the first attempt is in the ledger.
+  removeSecondTenant(gas);
+  press(gas, buttons(unsure)[0].callback_data, OWNER_ID, plain(unsure.text));
+
+  const after = lastEdit(gas);
+  assert.ok(after.text.includes('Saqlandi'), after.text);
+  assert.ok(after.text.includes('Avvalgi urinishda saqlangan'));
+  assert.ok(!after.text.includes('Saqlanmadi'));
+  assert.strictEqual(buttons(after).length, 0);
+  assert.strictEqual(transactions(gas).length, 1);
+  assert.strictEqual(JSON.parse(gas.__cache[draftKeys(gas)[0]]).state, 'saved');
+});
+
+test('a card whose draft is gone and whose rows are not in the ledger does not promise "nothing was saved"', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  // The draft is lost while (for all this press can know) a confirmation is still writing.
+  draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
+
+  press(gas, buttons(card)[0].callback_data, OWNER_ID, plain(card.text));
+
+  const text = lastEdit(gas).text;
+  assert.ok(!text.includes('Hech narsa saqlanmadi'), text);
+  assert.ok(text.includes('Tarix'), 'the owner is sent to look before dictating it again');
+  assert.strictEqual(buttons(lastEdit(gas)).length, 0);
+  assert.strictEqual(transactions(gas).length, 0);
+});
+
+test('a refusal on a card filled to the brim keeps every entry whole above the button', () => {
+  const gas = boot();
+  // A draft whose card, without the words heard, is as long as a confirmable card may be.
+  const entries = [];
+  for (let i = 0; i < 10; i++) {
+    entries.push({ kind: 'ordinary', type: 'Income', tenant: 'Alisher Salon', period: PERIOD, amount: 100 + i,
+      currency: 'USD', method: 'Naqd', comment: '' });
+  }
+  const draft = { transcript: 'Alisherdan '.repeat(80), note: '', entries };
+  const limit = gas.TELEGRAM_MAX_TEXT_LENGTH - gas.VOICE_CARD_RESERVE;
+  let pad = 0;
+  for (;;) {
+    entries.forEach(entry => { entry.comment = '<&> '.repeat(pad + 1).slice(0, 300); });
+    if (!gas.voiceCardFits_(draft)) break;
+    pad += 1;
+  }
+  entries.forEach(entry => { entry.comment = '<&> '.repeat(pad).slice(0, 300); });
+  assert.ok(gas.voiceCardFits_(draft));
+  assert.ok(gas.voiceCardText_(draft, 'pending', '', '', 0).length > limit - 120, 'the card is close to the limit');
+
+  // A refusal that quotes a name made of ampersands: five characters each once escaped.
+  const refusal = 'Saqlanmadi: ijarachi topilmadi: ' + '&'.repeat(280);
+  const text = gas.buildVoiceCardText_(draft, 'pending', refusal);
+  assert.ok(text.length <= gas.TELEGRAM_MAX_TEXT_LENGTH, String(text.length));
+  assertWholeMarkup(text);
+  const shownComment = gas.escapeTelegramHtml_(entries[0].comment);
+  assert.strictEqual((text.match(/📝 [^\n]*/g) || []).filter(line => line === '📝 ' + shownComment).length, 10,
+    'every comment is shown in full');
+  assert.ok(!text.includes('…\n'), 'and none is cut');
+});
+
 test('a report that could not be queued is said on the card, not promised', () => {
   const gas = boot();
   const card = dictate(gas);
@@ -406,6 +503,23 @@ test('a report that could not be queued is said on the card, not promised', () =
   assert.ok(saved.text.includes("navbatga qo'yilmadi"));
   assert.ok(!saved.text.includes('alohida yuboriladi'));
   assert.strictEqual(transactions(gas).length, 1);
+});
+
+test('the web page can ask whether a save whose answer it lost went through', () => {
+  const gas = boot();
+  const draft = post(gas, { action: 'voice_parse_entry', text: 'Alisherdan besh yuz dollar ijara oldim' });
+  const requestId = 'wv_1764400000000_abc123';
+  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId }), { status: 'success', saved: false });
+
+  post(gas, { action: 'create_transaction_bulk', requestId, source: 'Web', createdBy: 'tester', entries: draft.entries });
+  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId }), { status: 'success', saved: true });
+  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId: 'wv_1764400000000_other1' }),
+    { status: 'success', saved: false }, 'another submission is not this one');
+
+  for (const bad of ['', 'tgv_1_abc', 'wv_../../x', 'wv_' + 'a'.repeat(80)]) {
+    assert.strictEqual(post(gas, { action: 'check_voice_save', requestId: bad }).status, 'error', bad);
+  }
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 1, 'asking costs nothing outside');
 });
 
 test('a voice message Telegram delivers twice is heard once', () => {
@@ -880,7 +994,7 @@ test('the draft the web gets is one create_transaction_bulk accepts as it stands
 });
 
 test('every voice action is refused without a session', () => {
-  for (const action of ['voice_parse_entry', 'get_voice_settings', 'save_voice_settings', 'test_voice_settings']) {
+  for (const action of ['voice_parse_entry', 'get_voice_settings', 'save_voice_settings', 'test_voice_settings', 'check_voice_save']) {
     const gas = boot();
     const result = readJsonOutput(gas.doPost(postEvent({ action, text: 'Aptekadan 1 mln oldim', anthropicKey: ANTHROPIC_KEY })));
     assert.strictEqual(result.status, 'error', action);
@@ -989,8 +1103,16 @@ test('a Gemini key is not judged by its shape: the service is the judge', () => 
   assert.strictEqual(saved.settings.sttKeyTail, '6789');
   assert.ok(!JSON.stringify(saved).includes(dotted));
 
+  // Any visible ASCII travels in a header, so any is accepted.
+  const plus = 'AIzaFake+Key/For=Tests~0123456789';
+  assert.strictEqual(post(gas, { action: 'save_voice_settings', sttKey: plus }).status, 'success');
+  assert.strictEqual(gas.__properties.VOICE_STT_API_KEY, plus);
+
   // What cannot travel in a header is still kept out.
-  assert.strictEqual(post(gas, { action: 'save_voice_settings', sttKey: 'a key with spaces in it, twenty+' }).status, 'error');
+  for (const bad of ['a key with spaces in it, twenty+', 'line\nbreak-0123456789abcdef', 'ключ-0123456789abcdef', 'x'.repeat(600)]) {
+    assert.strictEqual(post(gas, { action: 'save_voice_settings', sttKey: bad }).status, 'error', bad);
+  }
+  assert.strictEqual(gas.__properties.VOICE_STT_API_KEY, plus);
 });
 
 test('neither key is ever written to a sheet or a log', () => {

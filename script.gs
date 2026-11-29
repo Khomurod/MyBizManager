@@ -19200,6 +19200,8 @@ var VOICE_MAX_SECONDS = 180;
 var VOICE_MAX_PERIOD_DISTANCE = 12;
 /** Room kept on a card for the lines its later states add ("Saqlanmadi: ..."). */
 var VOICE_CARD_RESERVE = 400;
+/** The longest line a later state may add above the entries, as it is sent. Inside the reserve. */
+var VOICE_CARD_EXTRA_LIMIT = 300;
 /**
  * How long a confirmation may be "in progress" before it is taken for dead.
  * Longer than any execution is allowed to run, on either runtime.
@@ -19301,8 +19303,9 @@ function saveVoiceSettings_(payload) {
   }
   // Deliberately loose: Google issues keys in more than one shape ("AIza...",
   // "AQ. ..."), and the judge of a key is the service ("Tekshirish"), not a
-  // pattern here. This only keeps out what cannot travel in a header.
-  if (sttKey && !/^[A-Za-z0-9_.\-]{20,300}$/.test(sttKey)) {
+  // pattern here. This only keeps out what cannot travel in a header: anything
+  // but visible ASCII, and a paste of something far too long to be a key.
+  if (sttKey && !/^[\x21-\x7E]{8,512}$/.test(sttKey)) {
     errors.push("Gemini API kaliti noto'g'ri ko'rinishda.");
   }
   if (hasModel && sttModel && !/^[a-z0-9][a-z0-9.\-]{2,59}$/.test(sttModel)) {
@@ -19867,7 +19870,8 @@ function isVoiceAction_(action) {
   return action === 'voice_parse_entry' ||
          action === 'get_voice_settings' ||
          action === 'save_voice_settings' ||
-         action === 'test_voice_settings';
+         action === 'test_voice_settings' ||
+         action === 'check_voice_save';
 }
 
 /**
@@ -19884,6 +19888,9 @@ function voiceAction_(action, payload, doc) {
   if (action === 'get_voice_settings') {
     return jsonOutput_({ status: "success", settings: voiceSettingsView_() });
   }
+  // Asked by the page after a save whose answer it never received. A read of
+  // the ledger: it costs nothing outside, so it is not counted against `voice`.
+  if (action === 'check_voice_save') return jsonOutput_(checkVoiceSave_(doc, payload));
 
   // After the gate, so a stranger cannot spend the allowance; before the work,
   // because the work is what costs money.
@@ -19898,6 +19905,23 @@ function voiceAction_(action, payload, doc) {
     ? { audioBase64: audio.data, mime: audio.mime }
     : { text: payload && payload.text });
   return jsonOutput_(draft);
+}
+
+/**
+ * Whether the ledger holds rows a web draft's confirmation wrote.
+ *
+ * The page asks this when a save's answer was lost and it cannot simply press
+ * again -- the retry was refused, or the dialog is being closed. Read under
+ * the script lock, so a write that holds the lock is finished before the
+ * answer is given. "No" is the ledger as it is now: a request still on its
+ * way to the server is not in it.
+ */
+function checkVoiceSave_(doc, payload) {
+  var requestBase = String((payload && payload.requestId) || "");
+  if (!/^wv_[a-z0-9_]{6,60}$/.test(requestBase)) return { status: "error", message: "requestId noto'g'ri." };
+  if (!isLedgerActive_(doc)) return { status: "success", saved: false };
+  var saved = voiceLocked_(function () { return voiceDraftWasSaved_(doc, requestBase); });
+  return { status: "success", saved: saved };
 }
 
 // ------------------------------------------------------------------ the card
@@ -19927,11 +19951,27 @@ function voiceEntryLines_(entry, index, total, commentLimit) {
 /**
  * The card's text with nothing shortened but what the caller says.
  * `state` is "pending" (waiting for the owner), "blocked" (something on it
- * cannot be saved), "saved", "saved_unreported" or "cancelled".
+ * cannot be saved), "saved", "saved_unreported", "saved_earlier" (the ledger
+ * already held the rows when this press was refused) or "cancelled".
  */
+/**
+ * `text` escaped for the card and no longer than `limit` once escaped.
+ * Cut before escaping, never after: an "&" is five characters on the card,
+ * and a cut through "&amp;" is a message Telegram refuses.
+ */
+function voiceEscapedWithin_(text, limit) {
+  var raw = String(text || "").slice(0, limit);
+  var escaped = escapeTelegramHtml_(raw);
+  while (escaped.length > limit && raw.length > 0) {
+    raw = raw.slice(0, raw.length - Math.max(1, Math.ceil((escaped.length - limit) / 5)));
+    escaped = escapeTelegramHtml_(raw);
+  }
+  return escaped;
+}
+
 function voiceCardText_(draft, state, extra, transcript, commentLimit) {
   var entries = draft.entries || [];
-  var saved = state === "saved" || state === "saved_unreported";
+  var saved = state === "saved" || state === "saved_unreported" || state === "saved_earlier";
   var title;
   if (saved) {
     title = "✅ <b>Saqlandi</b>" + (entries.length > 1 ? " (" + entries.length + " ta yozuv)" : "");
@@ -19944,7 +19984,9 @@ function voiceCardText_(draft, state, extra, transcript, commentLimit) {
   }
 
   var blocks = [title];
-  if (extra) blocks.push(escapeTelegramHtml_(String(extra).slice(0, 300)));
+  // Inside the room `voiceCardFits_` kept free, whatever the text is made of:
+  // a refusal can quote a tenant's name, and a name can be all ampersands.
+  if (extra) blocks.push(voiceEscapedWithin_(extra, VOICE_CARD_EXTRA_LIMIT));
   if (transcript) blocks.push("<i>Eshitildi:</i> «" + escapeTelegramHtml_(transcript) + "»");
   for (var i = 0; i < entries.length; i++) {
     blocks.push(voiceEntryLines_(entries[i], i, entries.length, commentLimit));
@@ -19955,6 +19997,9 @@ function voiceCardText_(draft, state, extra, transcript, commentLimit) {
   // Said rather than promised: the rows are in, the report is not on its way.
   if (state === "saved_unreported") {
     blocks.push("⚠️ Guruhga hisobot navbatga qo'yilmadi. Yozuv saqlangan — Tarixda ko'rinadi.");
+  }
+  if (state === "saved_earlier") {
+    blocks.push("ℹ️ Avvalgi urinishda saqlangan — Tarixda ko'rinadi. Guruhga hisobot ketmagan bo'lishi mumkin.");
   }
   if (state === "blocked") blocks.push("Qayta, aniqroq aytib yuboring yoki /yangi orqali kiriting.");
   return blocks.join("\n\n");
@@ -19986,7 +20031,14 @@ function buildVoiceCardText_(draft, state, extra) {
   if (text.length > TELEGRAM_MAX_TEXT_LENGTH && heard) {
     var room = heard.length - (text.length - TELEGRAM_MAX_TEXT_LENGTH) - 1;
     text = voiceCardText_(draft, state, extra, room >= 40 ? heard.slice(0, room) + "…" : "", 0);
+    // The cut was counted in characters heard, and some are longer once escaped.
+    if (text.length > TELEGRAM_MAX_TEXT_LENGTH) text = voiceCardText_(draft, state, extra, "", 0);
   }
+  // Comments are cut on a card that has no button and never had one. A card
+  // that was offered for confirmation fits without its transcript by
+  // construction (`voiceCardFits_`, `VOICE_CARD_EXTRA_LIMIT`), and its button
+  // saves every comment: none of them is ever shown shortened above it.
+  if (state !== "blocked") return text;
   if (text.length > TELEGRAM_MAX_TEXT_LENGTH) text = voiceCardText_(draft, state, extra, "", 60);
   if (text.length > TELEGRAM_MAX_TEXT_LENGTH) text = voiceCardText_(draft, state, extra, "", -1);
   return text;
@@ -20201,9 +20253,11 @@ function voiceDraftWasSaved_(doc, requestBase) {
  *   "cancel"   cancelled; the draft is gone
  *   "busy"     cancel pressed while a confirmation is writing
  *
- * `saving` is a claim with a time on it. A confirmation that died leaves it
- * behind, so after `VOICE_SAVING_STALE_MS` it stops protecting anything: the
- * ledger is asked what happened, and the draft is saved or pending again.
+ * `saving` is a claim with a time and a maker on it (`savingBy`). A
+ * confirmation that died leaves it behind, so after `VOICE_SAVING_STALE_MS` it
+ * stops protecting anything: the ledger is asked what happened, and the draft
+ * is saved or pending again. `owner` says whether this press made the claim:
+ * only the press that made it may take it back (`voiceReleaseClaim_`).
  */
 function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
   return voiceLocked_(function () {
@@ -20216,11 +20270,14 @@ function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
       if (now - Number(draft.savingAt || 0) < VOICE_SAVING_STALE_MS) {
         // A second confirm is let through: the request id makes it the same
         // submission, and it waits its turn for the ledger behind the first.
-        return { action: confirm ? "save" : "busy", draft: draft };
+        // It does not take the claim over, so whatever becomes of it, the
+        // first one's claim stands until the first one is done.
+        return { action: confirm ? "save" : "busy", draft: draft, owner: false };
       }
       if (voiceDraftWasSaved_(doc, requestBase)) {
         draft.state = "saved";
         delete draft.savingAt;
+        delete draft.savingBy;
         cache.put(key, JSON.stringify(draft), VOICE_DRAFT_TTL_SECONDS);
         return { action: "saved", draft: draft };
       }
@@ -20232,8 +20289,26 @@ function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
     }
     draft.state = "saving";
     draft.savingAt = now;
+    draft.savingBy = Utilities.getUuid();
     cache.put(key, JSON.stringify(draft), VOICE_DRAFT_TTL_SECONDS);
-    return { action: "save", draft: draft };
+    return { action: "save", draft: draft, owner: true };
+  });
+}
+
+/**
+ * Puts a draft whose save was refused back to `pending` -- if the claim on it
+ * is still the one this confirmation made. A second confirmation that was let
+ * through beside the first has no claim to give back, and must not give back
+ * the first one's while that one may still be writing.
+ */
+function voiceReleaseClaim_(cache, key, savingBy) {
+  voiceLocked_(function () {
+    var current = safeParseJSON_(cache.get(key), null);
+    if (!current || current.state !== "saving" || current.savingBy !== savingBy) return;
+    current.state = "pending";
+    delete current.savingAt;
+    delete current.savingBy;
+    cache.put(key, JSON.stringify(current), VOICE_DRAFT_TTL_SECONDS);
   });
 }
 
@@ -20269,7 +20344,10 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
     try {
       outcome = voiceDraftWasSaved_(doc, requestBase)
         ? "✅ Bu qoralama allaqachon saqlangan. Yozuvlari Tarixda — qayta yubormang."
-        : "⌛ Bu qoralamaning muddati o'tgan. Hech narsa saqlanmadi — ovozli xabarni qayta yuboring.";
+        // "Not in the ledger", not "was not saved": a confirmation still
+        // writing when its draft was lost is not in the ledger yet either.
+        : "⌛ Bu qoralamaning muddati o'tgan va daftarda undan yozuv yo'q. Qayta yuborishdan oldin " +
+          "Tarixga bir qarang: yozuv u yerda bo'lmasa, xabarni qayta yuboring.";
     } catch (lookupError) {
       outcome = "⌛ Bu qoralamaning muddati o'tgan. Saqlangan-saqlanmaganini Tarixdan tekshiring, " +
         "keyin kerak bo'lsa qayta yuboring.";
@@ -20315,21 +20393,24 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
     result = { status: "error", message: redactSecrets_(saveError).slice(0, 200), uncertain: true };
   }
 
-  if (result.status !== "success") {
+  // A refusal says nothing of an earlier attempt. The bulk checks the entries
+  // before it looks for rows it already wrote, so a press after a save that
+  // threw (or beside one still writing) can be refused -- the tenant was
+  // removed in between -- while the rows are in the ledger. The ledger is
+  // asked before the card says "not saved"; it is not sent a second report,
+  // because whether the first attempt queued one is not known here.
+  var alreadySaved = false;
+  if (result.status !== "success" && !result.uncertain) {
+    try { alreadySaved = voiceDraftWasSaved_(doc, requestBase); } catch (lookupError) { result.uncertain = true; }
+  }
+
+  if (result.status !== "success" && !alreadySaved) {
     // A refusal wrote nothing (a submission is all or nothing), so the draft
     // is pending again and both buttons stay: a busy database is worth
     // another press, and a refusal says why in the first line. A save that
     // *threw* may have written: the claim is left to expire by itself, and
     // the next press of "Tasdiqlash" is the same submission either way.
-    if (!result.uncertain) {
-      voiceLocked_(function () {
-        var current = safeParseJSON_(cache.get(key), null);
-        if (!current || current.state !== "saving") return;
-        current.state = "pending";
-        delete current.savingAt;
-        cache.put(key, JSON.stringify(current), VOICE_DRAFT_TTL_SECONDS);
-      });
-    }
+    if (!result.uncertain && claim.owner) voiceReleaseClaim_(cache, key, draft.savingBy);
     voiceShowTelegram_(chatId, messageId,
       buildVoiceCardText_(draft, "pending", result.uncertain
         ? "Saqlangani noma'lum. «Tasdiqlash»ni yana bosing — yozuv ikki marta saqlanmaydi."
@@ -20343,8 +20424,14 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
   // if this line were lost.
   draft.state = "saved";
   delete draft.savingAt;
+  delete draft.savingBy;
   cache.put(key, JSON.stringify(draft), VOICE_DRAFT_TTL_SECONDS);
   recordLastOperation_(doc, "telegram_voice_entry");
+
+  if (alreadySaved) {
+    voiceShowTelegram_(chatId, messageId, buildVoiceCardText_(draft, "saved_earlier"));
+    return;
+  }
 
   var queued = false;
   if (!result.duplicate) {

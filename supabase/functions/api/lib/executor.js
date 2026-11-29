@@ -208,6 +208,10 @@
         return step;
       }
       var deferredNow = sendDeferred(tape, options);
+      // What was cached under the script lock is stored before the lock is
+      // let go. On Apps Script a cache write is immediate, and code relies on
+      // it: a claim written under the lock must be there for the next holder.
+      if (releasesLease(step.pending.key)) await deferredNow;
       var answer = options.perform(step.pending.request);
       var settled = await Promise.all([answer, deferredNow]);
       tape.io.push({ key: step.pending.key, response: settled[0] });
@@ -229,6 +233,13 @@
       }
       tape.io.push({ key: step.pending.key, response: options.perform(step.pending.request) });
     }
+  }
+
+  /** Whether an I/O gives the script lock (app_lease) back: on its own, or with the batch it guarded. */
+  function releasesLease(key) {
+    var text = String(key);
+    return text.indexOf('/rest/v1/rpc/mbm_unlock') !== -1 ||
+      (text.indexOf('/rest/v1/rpc/mbm_apply') !== -1 && text.indexOf('"op":"unlock"') !== -1);
   }
 
   function sendDeferred(tape, options) {

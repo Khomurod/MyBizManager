@@ -142,11 +142,14 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
 
   /**
    * Opens the admin on the Yangi tab. `hold` keeps every bulk save in the air
-   * until released; `lose: { count }` saves that many and drops their answers.
+   * until released; `lose: { count }` saves that many and drops their answers
+   * (`write: false`: drops them before they reach the backend); `failCheck`
+   * drops every question about an earlier save.
    */
   async function openAdmin(options = {}) {
     const backend = options.backend || bootBackend(options);
     const submitted = [];
+    const checks = [];
     const waiting = [];
     const context = await browser.newContext({ viewport: { width: 414, height: 896 }, permissions: ['microphone'] });
 
@@ -174,12 +177,19 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
         if (options.lose && options.lose.count > 0) {
           // The save is done; its answer never reaches the page.
           options.lose.count -= 1;
-          answered();
+          if (options.lose.write !== false) answered();
           await route.abort('failed');
           return;
         }
         if (options.hold) {
           await new Promise(resolve => waiting.push(async () => { await fulfill(); resolve(); }));
+          return;
+        }
+      }
+      if (payload.action === 'check_voice_save') {
+        checks.push(payload);
+        if (options.failCheck) {
+          await route.abort('failed');
           return;
         }
       }
@@ -204,7 +214,7 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       while (!waiting.length) await page.waitForTimeout(20);
       await waiting.shift()();
     }
-    return { page, context, backend, submitted, pageErrors, alerts, release };
+    return { page, context, backend, submitted, checks, pageErrors, alerts, release };
   }
 
   async function dictateText(page, text) {
@@ -403,6 +413,85 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       assert.deepStrictEqual(pageErrors, []);
     } finally {
       await context.close();
+    }
+  });
+
+  test('a retry refused after a lost answer asks the ledger before it lets the draft be changed', async () => {
+    const backend = bootBackend();
+    const { page, context, submitted, checks, alerts, pageErrors } = await openAdmin({ backend, lose: { count: 1 } });
+    try {
+      await dictateText(page, 'Alisherdan besh yuz dollar ijara oldim');
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+      await page.click('#voiceConfirmBtn');
+      await page.waitForSelector('#voiceError:not(.hidden)');
+      assert.strictEqual(storedRows(backend).length, 1);
+
+      // The retry is checked before the ledger is searched, so it is refused
+      // over rows that are already in.
+      const config = backend.__spreadsheet.getSheetByName('System_Config');
+      const values = config.getDataRange().getValues();
+      const row = values.findIndex(r => r[0] === 'Omad_Tenants');
+      config.getRange(row + 1, 2).setValue(JSON.stringify([TENANTS[0]]));
+
+      await page.click('#voiceConfirmBtn');
+      await page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+
+      assert.strictEqual(submitted.length, 2);
+      assert.strictEqual(checks.length, 1);
+      assert.strictEqual(checks[0].requestId, submitted[0].requestId);
+      assert.strictEqual(storedRows(backend).length, 1);
+      assert.deepStrictEqual(alerts, ['Bu yozuvlar allaqachon saqlangan.']);
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('closing a draft whose save may have gone through asks the ledger first', async () => {
+    // It went through: the close says so instead of forgetting it.
+    let opened = await openAdmin({ lose: { count: 1 } });
+    try {
+      await dictateText(opened.page, 'Alisherdan besh yuz dollar ijara oldim');
+      await opened.page.click('#voiceConfirmBtn');
+      await opened.page.waitForSelector('#voiceError:not(.hidden)');
+      await opened.page.click('#voiceModal [aria-label="Yopish"]');
+      await opened.page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+      assert.strictEqual(opened.checks.length, 1);
+      assert.deepStrictEqual(opened.alerts, ['Bu yozuvlar allaqachon saqlangan.']);
+      assert.strictEqual(storedRows(opened.backend).length, 1);
+    } finally {
+      await opened.context.close();
+    }
+
+    // It never arrived: the dialog simply closes.
+    opened = await openAdmin({ lose: { count: 1, write: false } });
+    try {
+      await dictateText(opened.page, 'Alisherdan besh yuz dollar ijara oldim');
+      await opened.page.click('#voiceConfirmBtn');
+      await opened.page.waitForSelector('#voiceError:not(.hidden)');
+      await opened.page.click('#voiceModal [aria-label="Yopish"]');
+      await opened.page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+      assert.deepStrictEqual(opened.alerts, []);
+      assert.strictEqual(storedRows(opened.backend).length, 0);
+    } finally {
+      await opened.context.close();
+    }
+
+    // Nobody can say: the first press warns, the second closes.
+    opened = await openAdmin({ lose: { count: 1, write: false }, failCheck: true });
+    try {
+      await dictateText(opened.page, 'Alisherdan besh yuz dollar ijara oldim');
+      await opened.page.click('#voiceConfirmBtn');
+      await opened.page.waitForSelector('#voiceError:not(.hidden)');
+      await opened.page.click('#voiceModal [aria-label="Yopish"]');
+      await opened.page.waitForFunction(() => /noma'lum/.test(document.getElementById('voiceError').textContent));
+      assert.strictEqual(await opened.page.isVisible('#voiceStepDraft'), true);
+      assert.match(await opened.page.textContent('#voiceError'), /Tarixni tekshiring/);
+      await opened.page.click('#voiceModal [aria-label="Yopish"]');
+      await opened.page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+      assert.deepStrictEqual(opened.pageErrors, []);
+    } finally {
+      await opened.context.close();
     }
   });
 

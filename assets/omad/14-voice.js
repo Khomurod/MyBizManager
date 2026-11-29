@@ -93,6 +93,60 @@ function closeVoiceEntry() {
     voiceOpener = null;
 }
 
+/**
+ * What the ledger says of a submission whose answer was lost: 'saved',
+ * 'absent' (it is not there now) or 'unknown' (the question got no answer).
+ */
+async function voiceSaveOutcome(draft) {
+    try {
+        const answer = await callBackend({ action: 'check_voice_save', requestId: draft.requestId });
+        if (!isSuccessResponse(answer)) return 'unknown';
+        return answer.saved ? 'saved' : 'absent';
+    } catch (error) {
+        return 'unknown';
+    }
+}
+
+/** The end of a draft the ledger turned out to hold already. */
+function finishVoiceSavedEarlier() {
+    const writeSeq = nextOmadWrite_();
+    voiceDraft = null;
+    closeVoiceEntry();
+    alert('Bu yozuvlar allaqachon saqlangan.');
+    // No figures came with this: the background refresh brings them.
+    settleOmadWrite_(null, writeSeq);
+}
+
+/**
+ * The dialog's close button.
+ *
+ * A draft whose save may have gone through is not simply thrown away: closing
+ * forgets its request id, and whatever is entered next is a new submission.
+ * The ledger is asked first. Saved: said so. Not there: closed. No answer:
+ * the first press says what is not known, and only the second one closes.
+ */
+async function requestCloseVoiceEntry() {
+    const draft = voiceDraft;
+    if (voiceSaving) return;
+    if (!draft || !draft.uncertain || draft.closeWarned) {
+        closeVoiceEntry();
+        return;
+    }
+    setVoiceSaveLock(true, 'Tekshirilmoqda…');
+    const outcome = await voiceSaveOutcome(draft);
+    setVoiceSaveLock(false);
+    if (voiceDraft !== draft) return;
+    if (outcome === 'saved') {
+        finishVoiceSavedEarlier();
+    } else if (outcome === 'absent') {
+        closeVoiceEntry();
+    } else {
+        draft.closeWarned = true;
+        setVoiceError("Bu yozuv saqlangan-saqlanmagani noma'lum: server javob bermadi. Qayta kiritishdan oldin " +
+            "Tarixni tekshiring. Baribir yopish uchun yana bir marta bosing.");
+    }
+}
+
 /** Tab stays inside the open dialog, and Escape is a tap beside it. */
 function onVoiceModalKeydown(event) {
     if (!voiceModalOpen()) return;
@@ -424,10 +478,10 @@ function voiceBulkEntry(entry) {
     };
 }
 
-function setVoiceSaveLock(locked) {
+function setVoiceSaveLock(locked, label) {
     voiceSaving = locked;
     ['voiceConfirmBtn', 'voiceEditBtn', 'voiceRetryBtn'].forEach(id => { voiceEl(id).disabled = locked; });
-    if (locked) voiceEl('voiceConfirmLabel').textContent = 'Saqlanmoqda…';
+    if (locked) voiceEl('voiceConfirmLabel').textContent = label || 'Saqlanmoqda…';
     // Puts every button back the way the draft says, not simply "on".
     else if (voiceDraft) renderVoiceDraft();
 }
@@ -441,6 +495,7 @@ async function confirmVoiceDraft() {
     setVoiceSaveLock(true);
     let answer = null;
     let saved = null;
+    let savedEarlier = false;
     const writeSeq = nextOmadWrite_();
     try {
         answer = await callBackend({
@@ -451,22 +506,38 @@ async function confirmVoiceDraft() {
             entries: draft.entries.map(voiceBulkEntry),
             includeDashboard: true
         });
-        // An answer, whichever it is, settles it: a refusal wrote nothing (a
-        // submission is all or nothing).
-        draft.uncertain = false;
         if (isSuccessResponse(answer)) {
+            draft.uncertain = false;
             saved = { count: draft.entries.length, duplicate: !!answer.duplicate };
         } else {
             // The draft and its request id stay: pressing again retries this
             // submission rather than making a second one.
             const where = answer && answer.entryIndex !== undefined ? `${Number(answer.entryIndex) + 1}-yozuv: ` : '';
-            setVoiceError(where + ((answer && answer.message) || 'Saqlanmadi.'));
+            const refusal = where + ((answer && answer.message) || 'Saqlanmadi.');
+            // A refusal wrote nothing -- this time. It says nothing of an
+            // attempt whose answer was lost: the entries are checked before
+            // the ledger is searched for them, so a retry can be refused over
+            // rows that are already in. Only the ledger settles that.
+            const outcome = draft.uncertain ? await voiceSaveOutcome(draft) : 'absent';
+            if (outcome === 'saved') {
+                savedEarlier = true;
+            } else if (outcome === 'absent') {
+                draft.uncertain = false;
+                setVoiceError(refusal);
+            } else {
+                setVoiceError(refusal + " Avvalgi urinish saqlangan bo'lishi mumkin — Tarixni tekshiring.");
+            }
         }
     } catch (error) {
         draft.uncertain = true;
+        draft.closeWarned = false;
         setVoiceError("Tarmoq xatosi: yozuv saqlangan bo'lishi ham mumkin. «Tasdiqlash»ni yana bosing — ikki marta saqlanmaydi.");
     } finally {
         setVoiceSaveLock(false);
+    }
+    if (savedEarlier) {
+        finishVoiceSavedEarlier();
+        return;
     }
     if (!saved) return;
 
