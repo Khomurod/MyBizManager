@@ -345,7 +345,9 @@ for the draft's request id): rows there make it "already saved, do not send
 again"; no rows make it "nothing was saved and nothing will be — send it again
 if needed", because the lookup and a void of the request id are one step
 under the lock (`voiceSettleExpired_`), so a confirmation still on its way is
-refused when it reaches the ledger. "Bekor qilish" voids the request id the
+refused when it reaches the ledger. A lookup that fails says neither: the
+card keeps its buttons and asks for another press in a minute, never for a
+resend. "Bekor qilish" voids the request id the
 same way, so a confirmation let through before the cancel cannot write after
 the card says "Bekor qilindi". A voice message whose "heard once" mark cannot
 be read or taken is not processed: nothing paid is started, and the owner is
@@ -588,11 +590,16 @@ business actions recorded in one submission:
   than silently expanding or shrinking a financial submission. A partial prior
   attempt resumes only the entries that are missing.
 - A voice entry's request id (`tgv_…`, `wv_…`) can be **voided**
-  (`voidBulkRequest_`: a `bulk_void_<id>` cache mark for six hours, set under
-  the script lock only while none of its rows exist). `createTransactionBulk_`
-  looks for the mark inside its own lock and refuses a voided id as
-  `bulk_request_void`. It is what keeps "nothing was saved" true after the
-  owner has read it; other request ids are never looked up.
+  (`voidBulkRequest_`, set under the script lock only while none of its rows
+  exist). The voids are one System_Config value, `Voice_Voided_Requests`
+  (`{ request id: until }`, six hours each, at most 200, the oldest dropped
+  first): in the store, not a cache that can evict early, so both runtimes read
+  the same record under the same lock, and on Supabase the void goes out in the
+  same fenced `mbm_apply` that releases the lock. `createTransactionBulk_`
+  reads it inside its own lock and refuses a voided id as `bulk_request_void`.
+  It is what keeps "nothing was saved" true after the owner has read it; other
+  request ids are never looked up, and the key is outside the Omad_/Cafe_
+  scopes, so a void invalidates no summary.
 - At most **50 entries** (so at most 100 rows) in one submission.
 - Both clients freeze the grid **before the first await** and lock every control
   behind it, so what was submitted is what was on screen when the button was
@@ -862,17 +869,18 @@ batch whose writer no longer holds the lease is refused whole), and the CacheSer
 runtimes must agree on (the `/yangi` conversation, rate limits, a voice-entry
 draft waiting for its button — `vdraft_<user>_<draft>`, six hours — and the
 `voice_seen_<chat>_<message>` marker that makes a re-delivered voice message
-heard once, `vcard_<chat>_<message>`, which card shows which draft, and the
-`bulk_void_<request id>` mark of a submission that must never write) are
+heard once, and `vcard_<chat>_<message>`, which card shows which draft) are
 `app_cache` rows; display summaries are never cached by the Edge function.
 A cache write is deferred to go out beside the next I/O, **except that the
 lease is never released before the cache writes made under it are stored**
 (`releasesLease` in `executor.js`): a claim made under the lock must be there
 for the next holder, as it is on Apps Script. A write under the lock that was
 not stored (an HTTP or transport failure) stops the run before the release
-goes out, and the lease is handed back by the function; a read `app_cache`
-does not answer throws, as CacheService does when its service fails. Either
-way the code never acts on a claim it could not see or keep.
+goes out, and the lease is handed back by the function (a Telegram update
+stopped that way is answered 503, so Telegram delivers it again: nothing
+after the lock was done); a read `app_cache` does not answer, or answers with
+anything but a list, throws, as CacheService does when its service fails.
+Either way the code never acts on a claim it could not see or keep.
 
 ## 8. Integrations
 
@@ -1474,16 +1482,15 @@ composes the message from data it already stored.
   for anything else, where the same purchase twice a month is ordinary.
 - **A voice-entry draft lives in the cache for six hours.** After that its
   card answers "muddati o'tgan", with what the ledger says about it. On Apps
-  Script, `CacheService` may evict earlier; the effect is the same. The void
-  mark that keeps a cancelled or expired card unsaved is a cache entry too:
-  one evicted early would let a confirmation that arrives after that write.
-  Such a confirmation is seconds behind the answer; the mark is kept six hours.
+  Script, `CacheService` may evict earlier; the effect is the same. (The void
+  that keeps a cancelled or expired card unsaved is not in the cache: it is a
+  System_Config record, see [§6](#6-important-business-rules).)
 - **The two runtimes do not share a cache.** Apps Script's `CacheService` and
   the Edge function's `app_cache` are separate, so a voice message Telegram
   re-delivers at the moment the `telegram` group is switched between them can
-  be heard by both, a card made by one is "expired" on the other (the
-  ledger lookup still answers it), and a void made on one is not seen by the
-  other. The switch is a one-off; nothing else is affected.
+  be heard by both, and a card made by one is "expired" on the other (the
+  ledger lookup still answers it, and the void it then makes is in the store
+  both read). The switch is a one-off; nothing else is affected.
 - **The recording, the transcript and the tenant names leave the system.**
   The audio goes to Google together with the list of tenant names (so they are
   spelt the app's way; always `store: false`, including on the retry), the

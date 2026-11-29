@@ -8993,11 +8993,19 @@ var BULK_KIND_TENANT_PAID = "tenant_paid";
  * web save the ledger does not hold -- so a confirmation still on its way
  * cannot make that answer false after it was given. Only request ids with one
  * of these prefixes are looked up, so an ordinary bulk pays nothing for it.
+ *
+ * The voids are kept in System_Config, one JSON value: in the store, not in a
+ * cache that may evict an entry early, so both runtimes read the same record
+ * under the same lock, and a void written under the lock goes out with the
+ * batch that releases it (on Supabase, the same fenced `mbm_apply`). The key
+ * is outside the Omad_ and Cafe_ scopes, so a void invalidates no summary.
  */
 var BULK_VOIDABLE_PREFIXES = ["tgv_", "wv_"];
-var BULK_VOID_KEY_PREFIX = "bulk_void_";
+var BULK_VOID_CONFIG_KEY = "Voice_Voided_Requests";
 /** As long as a voice draft lives: nothing names its request id after that. */
-var BULK_VOID_SECONDS = 21600;
+var BULK_VOID_MS = 6 * 60 * 60 * 1000;
+/** The record stays small whatever is asked of it; the oldest go first. */
+var BULK_VOID_MAX = 200;
 var BULK_VOID_CODE = "bulk_request_void";
 
 function isVoidableBulkRequest_(requestBase) {
@@ -9008,20 +9016,37 @@ function isVoidableBulkRequest_(requestBase) {
   return false;
 }
 
-/**
- * Voids a submission. The caller holds the script lock and has just found
- * none of its rows in the ledger, so the answer it gives and this mark are one
- * step: a write waiting for the lock finds the mark when it gets it.
- */
-function voidBulkRequest_(requestBase) {
-  if (!isVoidableBulkRequest_(requestBase)) throw new Error("Bu so'rovni bekor qilib bo'lmaydi: " + requestBase);
-  CacheService.getScriptCache().put(BULK_VOID_KEY_PREFIX + requestBase, "1", BULK_VOID_SECONDS);
+/** The voids still in force, `{ requestBase: until }`. Read fresh: under the lock, never from a memo. */
+function bulkVoids_(doc, now) {
+  var stored = safeParseJSON_(getConfig(doc.getSheetByName("System_Config"), BULK_VOID_CONFIG_KEY), null);
+  var live = {};
+  if (!stored || typeof stored !== "object") return live;
+  for (var key in stored) {
+    if (Object.prototype.hasOwnProperty.call(stored, key) && Number(stored[key]) > now) live[key] = Number(stored[key]);
+  }
+  return live;
 }
 
-/** Read under the lock that guards the write. A cache that cannot be read throws: not knowing is not "not void". */
-function bulkRequestVoided_(requestBase) {
+/**
+ * Voids a submission. The caller holds the script lock and has just found
+ * none of its rows in the ledger, so the answer it gives and this record are
+ * one step: a write waiting for the lock finds the record when it gets it.
+ */
+function voidBulkRequest_(doc, requestBase) {
+  if (!isVoidableBulkRequest_(requestBase)) throw new Error("Bu so'rovni bekor qilib bo'lmaydi: " + requestBase);
+  var now = new Date().getTime();
+  var voids = bulkVoids_(doc, now);
+  voids[requestBase] = now + BULK_VOID_MS;
+  var keys = Object.keys(voids).sort(function (a, b) { return voids[a] - voids[b]; });
+  var kept = {};
+  keys.slice(Math.max(0, keys.length - BULK_VOID_MAX)).forEach(function (key) { kept[key] = voids[key]; });
+  setConfig(doc.getSheetByName("System_Config"), BULK_VOID_CONFIG_KEY, JSON.stringify(kept));
+}
+
+/** Read under the lock that guards the write. */
+function bulkRequestVoided_(doc, requestBase) {
   if (!isVoidableBulkRequest_(requestBase)) return false;
-  return !!CacheService.getScriptCache().get(BULK_VOID_KEY_PREFIX + requestBase);
+  return Object.prototype.hasOwnProperty.call(bulkVoids_(doc, new Date().getTime()), requestBase);
 }
 
 /**
@@ -9371,7 +9396,7 @@ function createTransactionBulk_(doc, input) {
     // Someone was told this submission saved nothing, under this same lock.
     // (A void is only ever set while none of its rows exist, so the answer
     // above, for rows already in, is never in its way.)
-    if (bulkRequestVoided_(requestBase)) {
+    if (bulkRequestVoided_(doc, requestBase)) {
       return { status: "error", code: BULK_VOID_CODE, message: "Bu yuborish bekor qilingan: yozuv saqlanmadi." };
     }
 
@@ -20163,7 +20188,7 @@ function checkVoiceSave_(doc, payload) {
   if (!/^wv_[a-z0-9_]{6,60}$/.test(requestBase)) return { status: "error", message: "requestId noto'g'ri." };
   var saved = voiceLocked_(function () {
     if (isLedgerActive_(doc) && voiceDraftWasSaved_(doc, requestBase)) return true;
-    voidBulkRequest_(requestBase);
+    voidBulkRequest_(doc, requestBase);
     return false;
   });
   return { status: "success", saved: saved };
@@ -20788,7 +20813,7 @@ function voiceDraftWasSaved_(doc, requestBase) {
 function voiceSettleExpired_(doc, requestBase) {
   return voiceLocked_(function () {
     if (voiceDraftWasSaved_(doc, requestBase)) return true;
-    voidBulkRequest_(requestBase);
+    voidBulkRequest_(doc, requestBase);
     return false;
   });
 }
@@ -20841,7 +20866,7 @@ function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
       cache.remove(key);
       // "Bekor qilindi" stays true: a confirmation let through earlier and
       // still on its way to the ledger is refused when it gets there.
-      voidBulkRequest_(requestBase);
+      voidBulkRequest_(doc, requestBase);
       return { action: "cancel", draft: draft };
     }
     draft.state = "saving";
@@ -20910,8 +20935,13 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
         : "⌛ Bu qoralamaning muddati o'tgan. Undan hech narsa saqlanmagan va endi saqlanmaydi — " +
           "kerak bo'lsa, xabarni qayta yuboring.";
     } catch (lookupError) {
-      outcome = "⌛ Bu qoralamaning muddati o'tgan. Saqlangan-saqlanmaganini Tarixdan tekshiring, " +
-        "keyin kerak bo'lsa qayta yuboring.";
+      // Not settled, so neither answer may be given: a confirmation still on
+      // its way could write after a "send it again". The buttons stay, and
+      // the next press asks again.
+      voiceShowTelegram_(chatId, messageId, "⌛ Bu qoralamaning muddati o'tgan, lekin saqlangan-saqlanmagani hozir " +
+        "aniqlanmadi. Xabarni qayta yubormang: bir daqiqadan keyin shu yerdagi tugmani yana bosing.",
+        voiceCardKeyboard_(draftId));
+      return;
     }
     voiceShowTelegram_(chatId, messageId, outcome);
     return;

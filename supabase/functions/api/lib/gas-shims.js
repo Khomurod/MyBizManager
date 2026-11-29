@@ -315,9 +315,12 @@
         var failure = 'Exception: Service error: CacheService (app_cache ';
         if (!answer || answer.transportError) throw new Error(failure + 'unreachable)');
         if (answer.code !== 200) throw new Error(failure + 'answered ' + answer.code + ')');
+        // PostgREST answers a lookup with an array, empty when there is no
+        // row. Anything else (an empty body, an object) is not a miss.
         var rows;
-        try { rows = JSON.parse(answer.text || '[]'); } catch (error) { throw new Error(failure + 'answer unreadable)'); }
-        if (!Array.isArray(rows) || !rows.length) return null;
+        try { rows = JSON.parse(String(answer.text || '')); } catch (error) { rows = null; }
+        if (!Array.isArray(rows)) throw new Error(failure + 'answer unreadable)');
+        if (!rows.length) return null;
         if (new NativeDate(rows[0].expires_at).getTime() <= now()) return null;
         return rows[0].value;
       },

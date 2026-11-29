@@ -975,7 +975,7 @@ function checkVoiceSave_(doc, payload) {
   if (!/^wv_[a-z0-9_]{6,60}$/.test(requestBase)) return { status: "error", message: "requestId noto'g'ri." };
   var saved = voiceLocked_(function () {
     if (isLedgerActive_(doc) && voiceDraftWasSaved_(doc, requestBase)) return true;
-    voidBulkRequest_(requestBase);
+    voidBulkRequest_(doc, requestBase);
     return false;
   });
   return { status: "success", saved: saved };
@@ -1600,7 +1600,7 @@ function voiceDraftWasSaved_(doc, requestBase) {
 function voiceSettleExpired_(doc, requestBase) {
   return voiceLocked_(function () {
     if (voiceDraftWasSaved_(doc, requestBase)) return true;
-    voidBulkRequest_(requestBase);
+    voidBulkRequest_(doc, requestBase);
     return false;
   });
 }
@@ -1653,7 +1653,7 @@ function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
       cache.remove(key);
       // "Bekor qilindi" stays true: a confirmation let through earlier and
       // still on its way to the ledger is refused when it gets there.
-      voidBulkRequest_(requestBase);
+      voidBulkRequest_(doc, requestBase);
       return { action: "cancel", draft: draft };
     }
     draft.state = "saving";
@@ -1722,8 +1722,13 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
         : "⌛ Bu qoralamaning muddati o'tgan. Undan hech narsa saqlanmagan va endi saqlanmaydi — " +
           "kerak bo'lsa, xabarni qayta yuboring.";
     } catch (lookupError) {
-      outcome = "⌛ Bu qoralamaning muddati o'tgan. Saqlangan-saqlanmaganini Tarixdan tekshiring, " +
-        "keyin kerak bo'lsa qayta yuboring.";
+      // Not settled, so neither answer may be given: a confirmation still on
+      // its way could write after a "send it again". The buttons stay, and
+      // the next press asks again.
+      voiceShowTelegram_(chatId, messageId, "⌛ Bu qoralamaning muddati o'tgan, lekin saqlangan-saqlanmagani hozir " +
+        "aniqlanmadi. Xabarni qayta yubormang: bir daqiqadan keyin shu yerdagi tugmani yana bosing.",
+        voiceCardKeyboard_(draftId));
+      return;
     }
     voiceShowTelegram_(chatId, messageId, outcome);
     return;

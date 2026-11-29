@@ -215,7 +215,7 @@
       // the writes that travel with it) go out and before anything after the
       // lock -- a paid call, a save -- is reached; the lease is handed back by
       // the caller (`leasesLeftHeld`).
-      if (releasesLease(step.pending.key) && await deferredNow) throw new Error(LOST_UNDER_LOCK);
+      if (releasesLease(step.pending.key) && await deferredNow) throw lostUnderLock();
       var answer = options.perform(step.pending.request);
       var settled = await Promise.all([answer, deferredNow]);
       tape.io.push({ key: step.pending.key, response: settled[0] });
@@ -230,7 +230,7 @@
       if (tape.runs >= maxRuns) throw new Error('Replay: more than ' + maxRuns + ' runs for one request');
       var step = runOnce(tape, options.makeGlobals, options.invoke);
       var lost = sendDeferredSync(tape, options);
-      if (step.pending && lost && releasesLease(step.pending.key)) throw new Error(LOST_UNDER_LOCK);
+      if (step.pending && lost && releasesLease(step.pending.key)) throw lostUnderLock();
       if (!step.pending) {
         step.runs = tape.runs;
         step.ios = tape.io.length;
@@ -249,6 +249,17 @@
 
   var LOST_UNDER_LOCK = 'Replay: a cache write made under the script lock was not stored; ' +
     'the run stops before the lock is given back';
+
+  /**
+   * The error for that stop, marked `lostUnderLock`: nothing after the lock
+   * ran, so the caller may have the request sent again (index.ts asks
+   * Telegram to redeliver the update).
+   */
+  function lostUnderLock() {
+    var error = new Error(LOST_UNDER_LOCK);
+    error.lostUnderLock = true;
+    return error;
+  }
 
   /**
    * How many deferred writes were not stored, from what `performDeferred`

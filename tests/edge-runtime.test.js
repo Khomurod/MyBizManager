@@ -166,7 +166,8 @@ test('a cache write made under the lock that was not stored stops the run before
   ]) {
     const log = [];
     const tape = executor.createTape();
-    await assert.rejects(executor.run(Object.assign(backend(log), { tape, performDeferred })), /not stored/, label);
+    await assert.rejects(executor.run(Object.assign(backend(log), { tape, performDeferred })),
+      error => /not stored/.test(error.message) && error.lostUnderLock === true, label);
     assert.deepStrictEqual(log, ['lock'], label + ': neither the release nor what follows went out');
     assert.deepStrictEqual(executor.leasesLeftHeld(tape), ['x_1'], label + ': the lease is left for the caller to hand back');
   }
@@ -360,7 +361,9 @@ test('a cache read the database does not answer throws, as CacheService does; a 
     ['an HTTP failure', { code: 500, text: 'boom' }],
     ['a refusal', { code: 401, text: '{}' }],
     ['a transport failure', { transportError: 'Exception: DNS error' }],
-    ['an unreadable answer', { code: 200, text: '<html>' }]
+    ['an unreadable answer', { code: 200, text: '<html>' }],
+    ['an empty answer', { code: 200, text: '' }],
+    ['an object where an array belongs', { code: 200, text: '{"message":"x"}' }]
   ]) {
     const out = read(answer);
     assert.ok(out.error && /CacheService/.test(out.error.message), label);

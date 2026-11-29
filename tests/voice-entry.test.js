@@ -452,20 +452,93 @@ test('a card whose draft is gone and whose rows are not in the ledger is settled
   const [confirm] = buttons(card);
   const write = gas.createTransactionBulk_;
   // This press has claimed the draft and is on its way to the ledger when the
-  // draft is lost and the old card is pressed again.
+  // draft is lost and another press settles the card (what a press on a card
+  // whose draft is gone does, in its own execution).
   gas.createTransactionBulk_ = (doc, payload) => {
     draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
-    press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+    assert.strictEqual(gas.voiceSettleExpired_(doc, payload.requestId), false);
     return write(doc, payload);
   };
   press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
   gas.createTransactionBulk_ = write;
+  assert.strictEqual(transactions(gas).length, 0, 'the press that was on its way was refused when it got there');
+  assert.ok(!edits(gas).some(edit => /Saqlanmadi:|Saqlandi/.test(edit.text)), 'and it redrew nothing');
 
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
   const text = lastEdit(gas).text;
   assert.ok(text.includes('hech narsa saqlanmagan va endi saqlanmaydi'), text);
   assert.strictEqual(buttons(lastEdit(gas)).length, 0);
-  assert.strictEqual(transactions(gas).length, 0, 'the press that was on its way was refused when it got there');
-  assert.ok(!edits(gas).some(edit => edit.text.includes('Saqlanmadi:')), 'and it did not redraw the settled card');
+});
+
+test('a void outlives the cache: a confirmation that arrives after every cache entry is gone is still refused', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm] = buttons(card);
+  const write = gas.createTransactionBulk_;
+  gas.createTransactionBulk_ = (doc, payload) => {
+    draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
+    assert.strictEqual(gas.voiceSettleExpired_(doc, payload.requestId), false);
+    // The cache forgets everything before this press reaches the ledger.
+    Object.keys(gas.__cache).forEach(key => { delete gas.__cache[key]; });
+    return write(doc, payload);
+  };
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  gas.createTransactionBulk_ = write;
+  assert.strictEqual(transactions(gas).length, 0);
+});
+
+test('a void made by one runtime is seen by the other, both ways', () => {
+  // Under `npm run test:edge`, post() is answered by the Edge function and the
+  // direct calls by Apps Script: the void is a record in the store they share.
+  const gas = boot();
+  const draft = post(gas, { action: 'voice_parse_entry', text: 'Alisherdan besh yuz dollar ijara oldim' });
+  const payload = requestId => ({ requestId, source: 'Web', createdBy: 'tester', entries: draft.entries });
+  const here = () => { gas.resetRequestMemos_(); return gas.appDoc_(); };
+
+  const first = 'wv_1764400000002_aaa111';
+  assert.strictEqual(gas.checkVoiceSave_(here(), { requestId: first }).saved, false);
+  const late = post(gas, Object.assign({ action: 'create_transaction_bulk' }, payload(first)));
+  assert.strictEqual(late.code, 'bulk_request_void');
+
+  const second = 'wv_1764400000003_bbb222';
+  assert.strictEqual(post(gas, { action: 'check_voice_save', requestId: second }).saved, false);
+  assert.strictEqual(gas.createTransactionBulk_(here(), payload(second)).code, 'bulk_request_void');
+  assert.strictEqual(transactions(gas).length, 0);
+});
+
+test('a card that cannot be settled keeps its buttons and does not say "send it again"', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm] = buttons(card);
+  draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
+  const lookup = gas.voiceDraftWasSaved_;
+  gas.voiceDraftWasSaved_ = () => { throw new Error('ledger unreadable'); };
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  gas.voiceDraftWasSaved_ = lookup;
+
+  const unsettled = lastEdit(gas);
+  assert.ok(unsettled.text.includes('qayta yubormang'), unsettled.text);
+  assert.ok(!unsettled.text.includes('qayta yuboring'));
+  assert.strictEqual(buttons(unsettled).length, 2, 'the next press asks again');
+
+  press(gas, buttons(unsettled)[0].callback_data, OWNER_ID, plain(unsettled.text));
+  assert.ok(lastEdit(gas).text.includes('endi saqlanmaydi'));
+  assert.strictEqual(transactions(gas).length, 0);
+});
+
+test('the void record stays small: old voids expire, and only the newest are kept', () => {
+  const gas = boot();
+  gas.resetRequestMemos_();
+  const doc = gas.appDoc_();
+  const config = () => JSON.parse(gas.getConfig(doc.getSheetByName('System_Config'), 'Voice_Voided_Requests'));
+  for (let i = 0; i < gas.BULK_VOID_MAX + 5; i++) gas.voidBulkRequest_(doc, 'wv_1764400000000_n' + String(i).padStart(4, '0'));
+  const kept = Object.keys(config());
+  assert.strictEqual(kept.length, gas.BULK_VOID_MAX);
+  assert.ok(kept.includes('wv_1764400000000_n' + String(gas.BULK_VOID_MAX + 4).padStart(4, '0')), 'the newest is kept');
+  assert.ok(!kept.includes('wv_1764400000000_n0000'), 'the oldest went first');
+  assert.strictEqual(gas.bulkRequestVoided_(doc, 'wv_1764400000000_n0000'), false);
+  assert.strictEqual(gas.bulkRequestVoided_(doc, kept[0]), true);
+  assert.strictEqual(gas.bulkRequestVoided_(doc, 'seed_1'), false, 'an ordinary bulk is never looked up');
 });
 
 test('a confirmation on its way when the card was cancelled cannot write after "Bekor qilindi"', () => {
@@ -582,7 +655,7 @@ test('the web page can ask whether a save whose answer it lost went through, and
   for (const bad of ['', 'tgv_1_abc', 'wv_../../x', 'wv_' + 'a'.repeat(80)]) {
     assert.strictEqual(post(gas, { action: 'check_voice_save', requestId: bad }).status, 'error', bad);
   }
-  assert.throws(() => gas.voidBulkRequest_('bulk_1764400000000_x'), /bekor qilib bo'lmaydi/,
+  assert.throws(() => gas.voidBulkRequest_(null, 'bulk_1764400000000_x'), /bekor qilib bo'lmaydi/,
     'only the voice entry\'s ids can be voided');
   assert.strictEqual(callsTo(gas, 'anthropic.com').length, 1, 'asking costs nothing outside');
 });

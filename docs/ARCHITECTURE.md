@@ -360,7 +360,7 @@ Café actions additionally accept the café roles described in the permissions s
 | `create_transaction_bulk` | **yes** | Many business actions in one submission. Routed through `isLedgerAction_` like the batch action, so it inherits the same role list |
 | `voice_parse_entry` | **yes** | `{ text }` or `{ audio: { mime, data } }` (base64) → `{ transcript, entries, note, canConfirm }`; an entry may carry `debt` / `debtText` and `lookalike` / `lookalikeText` (what the ledger already says; `voiceWebDraft_` leaves out what the bot's drafts are rebuilt from). **Writes nothing**; the page saves a confirmed draft with `create_transaction_bulk`. Rate limited (`voice`, 20/min) |
 | `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The Claude key must look like `sk-ant-…`; the Gemini key only has to be 8–512 visible ASCII characters (what a header can carry) — Google issues several shapes, and "Tekshirish" is the judge. The test reads each provider's model description, which costs nothing |
-| `check_voice_save` | **yes** | `{ requestId: "wv_…" }` → `{ saved }`: whether the ledger holds rows of that web submission, read under the script lock. `saved: false` is final: the id is voided in the same step (`voidBulkRequest_`), so the lost request is refused if it arrives later. Asked by the dialog after a save whose answer was lost. Not rate limited (it spends nothing outside) |
+| `check_voice_save` | **yes** | `{ requestId: "wv_…" }` → `{ saved }`: whether the ledger holds rows of that web submission, read under the script lock. `saved: false` is final: the id is voided in the same step (`voidBulkRequest_`, a record in System_Config that both runtimes read), so the lost request is refused if it arrives later. Asked by the dialog after a save whose answer was lost. Not rate limited (it spends nothing outside) |
 | `get_tasks` (**POST only**) / `save_task` / `cancel_task` / `pause_routine` / `resume_routine` / `skip_occurrence` / `complete_occurrence` / `reopen_occurrence` | **yes** | The task board — reads included; see [TASKS.md](TASKS.md) |
 | `mini_home` / `mini_omad` / `mini_cafe` / `mini_tasks` | initData | Mini App reads — server-computed summaries |
 | `mini_save_transaction` / `mini_tenant_paid` / `mini_bulk_entry` / `mini_task_action` | initData | Mini App writes, through the shared implementations. Attribution fields come from the verified identity, never from the request |
@@ -1121,9 +1121,12 @@ was written under the lock is visible to the next holder. `performDeferred`
 hands back an answer per write; if one before a release was not stored (a
 failed status, a transport error, a sender that threw), the run stops there,
 before the release and before anything after the lock, so no code goes on
-from a claim the next holder cannot see. A lost write anywhere else costs a
-cache miss and is not acted on. A lease a failed run still held is released
-(`leasesLeftHeld` → `mbm_unlock`).
+from a claim the next holder cannot see. The error is marked
+`lostUnderLock`, and `index.ts` answers such a Telegram update with 503 so
+Telegram delivers it again (anything else is answered as a refusal, as any
+executor failure is). A lost write anywhere else costs a cache miss and is not
+acted on. A lease a failed run still held is released (`leasesLeftHeld` →
+`mbm_unlock`).
 
 `lib/gas-shims.js` provides the services: `UrlFetchApp` (`fetch`, `fetchAll`
 in parallel, `muteHttpExceptions`, Apps Script's exception texts),
@@ -1297,7 +1300,9 @@ draft's base — says whether it wrote. The same lookup answers a press on a
 card whose draft is gone (`voiceSettleExpired_`): it and a void of the
 request id are one step under the lock, so its "no" can be said as "nothing
 was saved, and nothing will be": a confirmation still on its way is refused
-when it reaches the ledger. A press on a card whose text already begins "✅"
+when it reaches the ledger. If the lookup itself fails, the card says it could
+not tell, keeps its buttons, and asks for another press later rather than a
+resend. A press on a card whose text already begins "✅"
 sends nothing — Telegram refuses an edit that changes nothing, and
 `telegramFetch_` records every refusal for the health page.
 

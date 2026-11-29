@@ -391,7 +391,13 @@ async function handle(req: Request): Promise<Response> {
     // refusal, not a 5xx, so the browser does not repeat the request on Apps
     // Script after part of it may have been done here.
     console.error(JSON.stringify({ action: label, runtime: 'edge', ms: Date.now() - started, fatal: errorText(error) }));
-    if (request.telegram) return fromOutput({ __html: 'OK' });
+    if (request.telegram) {
+      // A claim made under the lock was not stored, and the run stopped there:
+      // nothing after the lock happened (no paid call, no save). Telegram is
+      // asked to deliver the update again rather than told it was handled.
+      if ((error as Any)?.lostUnderLock) return json({ status: 'error', message: 'retry' }, 503);
+      return fromOutput({ __html: 'OK' });
+    }
     return json({ status: 'error', message: 'Edge: ' + errorText(error) });
   }
 }
