@@ -20039,12 +20039,14 @@ function voiceObjectOffer_(context, entries) {
     var names = [];
     if (entries[i].type === "Expense") names.push(tenantPaidExpenseSource_(entries[i].method));
     // Whose the entry's own month is: an October payment from a tenant who
-    // left in October is offered on a November card, as the save accepts it.
+    // left in October is offered on a November card, as the save accepts it,
+    // and not from one whose agreement begins in November.
     var month = isCanonicalPeriod_(entries[i].period) ? entries[i].period : context.period;
     for (var t = 0; t < context.tenants.length && names.length < VOICE_PICK_MAX_OPTIONS; t++) {
       var tenant = context.tenants[t];
       var past = tenant.endPeriod ? comparePeriods_(month, tenant.endPeriod) > 0 : tenant.active === false;
-      if (!past) names.push(tenant.name);
+      var early = tenant.startPeriod ? comparePeriods_(month, tenant.startPeriod) < 0 : false;
+      if (!past && !early) names.push(tenant.name);
     }
     return names.length ? { entry: i, names: names } : null;
   }
@@ -20522,7 +20524,7 @@ function voiceOfferDraft_(cache, chatId, fromId, messageId, draft) {
  * and the corrected ones can never both be saved. If the ledger does hold its
  * rows, the draft was saved after all and is not replaced.
  */
-function voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next) {
+function voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next, cardKey) {
   return voiceLocked_(function () {
     if (cache.get(key) !== seen) return "";
     var oldBase = voiceRequestBase_(fromId, draftId);
@@ -20531,6 +20533,9 @@ function voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next) {
     cache.remove(key);
     var nextId = Utilities.getUuid().split("-").join("");
     cache.put(voiceDraftKey_(fromId, nextId), voiceStoredDraft_(next), VOICE_DRAFT_TTL_SECONDS);
+    // A card redrawn in place (a pick) shows the new draft from this moment:
+    // a late press of the old draft's button then knows the card moved on.
+    if (cardKey) cache.put(cardKey, nextId, VOICE_DRAFT_TTL_SECONDS);
     return nextId;
   });
 }
@@ -20821,14 +20826,13 @@ function handleVoicePick_(callback, chatId, data, doc, fromId, cache) {
   }
   var nextId;
   try {
-    nextId = voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next);
+    nextId = voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next, voiceCardKey_(chatId, messageId));
   } catch (swapError) {
     sendTelegramMessage_(chatId, "⚠️ Tanlovni hozir qo'llab bo'lmadi, karta o'zgarmadi. Bir daqiqadan keyin yana bosing.");
     return;
   }
   if (!nextId) return;
   voiceShowTelegram_(chatId, messageId, buildVoiceCardText_(next, voiceDraftCardState_(next)), voiceDraftKeyboard_(nextId, next));
-  cache.put(voiceCardKey_(chatId, messageId), nextId, VOICE_DRAFT_TTL_SECONDS);
 }
 
 /** Runs `work` while holding the script lock, and answers what it answers. */
@@ -20931,10 +20935,12 @@ function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
         cache.put(key, JSON.stringify(draft), VOICE_DRAFT_TTL_SECONDS);
         return { action: "saved", draft: draft };
       }
-      cache.remove(key);
       // "Bekor qilindi" stays true: a confirmation let through earlier and
-      // still on its way to the ledger is refused when it gets there.
+      // still on its way to the ledger is refused when it gets there. The
+      // void comes first: one that cannot be made (a full record) leaves the
+      // draft as it was, and nothing is said to be cancelled.
       voidBulkRequest_(doc, requestBase);
+      cache.remove(key);
       return { action: "cancel", draft: draft };
     }
     draft.state = "saving";
@@ -20988,10 +20994,35 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
 
   var key = voiceDraftKey_(fromId, draftId);
   var requestBase = voiceRequestBase_(fromId, draftId);
-  var claim = voiceClaimDraft_(doc, cache, key, requestBase, confirm);
+  var claim;
+  try {
+    claim = voiceClaimDraft_(doc, cache, key, requestBase, confirm);
+  } catch (claimError) {
+    // Nothing was decided (the lock was busy, the cache did not answer, or a
+    // cancel could not be made to hold): the card and its buttons stay.
+    debugLog_(doc, "voice_claim_failed", redactSecrets_(claimError).slice(0, 200));
+    sendTelegramMessage_(chatId, "⚠️ Bu tugmani hozir bajarib bo'lmadi, karta o'zgarmadi. " +
+      "Bir daqiqadan keyin yana bosing.");
+    return;
+  }
   var draft = claim.draft;
 
   if (claim.action === "expired") {
+    // A pick puts a new draft on the same card. A late press of the old
+    // draft's button says nothing about the card it lands on, which may be
+    // saved: the card is left as it is.
+    var shownDraft;
+    try {
+      shownDraft = String(cache.get(voiceCardKey_(chatId, messageId)) || "");
+    } catch (cardError) {
+      sendTelegramMessage_(chatId, "⚠️ Bu tugmani hozir tekshira olmadim, karta o'zgarmadi. " +
+        "Bir daqiqadan keyin yana bosing.");
+      return;
+    }
+    if (shownDraft && shownDraft !== draftId) {
+      sendTelegramMessage_(chatId, "Bu tugma endi amalda emas: karta o'zgargan. Kartadagi joriy tugmalardan foydalaning.");
+      return;
+    }
     // "Nothing was saved" is only said when the ledger agrees. A card whose
     // confirmation went through but could not be redrawn keeps its button,
     // and telling its owner to dictate the note again would book it twice.
@@ -21025,7 +21056,8 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
   // is already shown is refused, and that refusal lands in the health page.
   if (claim.action === "saved") {
     var shown = String((callback.message && callback.message.text) || "");
-    if (shown.indexOf("✅") !== 0) voiceShowTelegram_(chatId, messageId, buildVoiceCardText_(draft, "saved"));
+    // Whether the first press queued the group report is not known here.
+    if (shown.indexOf("✅") !== 0) voiceShowTelegram_(chatId, messageId, buildVoiceCardText_(draft, "saved_earlier"));
     return;
   }
 

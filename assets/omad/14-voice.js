@@ -42,6 +42,12 @@ let voiceBusy = false;
 let voiceSaving = false;
 /** Bumped by every reset, so an answer that arrives late is recognised as late. */
 let voiceSeq = 0;
+/**
+ * The settings are being saved. One save at a time: two in flight can answer
+ * out of order, and the older answer would put back a model name the server
+ * no longer holds. The fields stay editable meanwhile.
+ */
+let voiceSettingsSaving = false;
 
 function voiceEl(id) {
     return document.getElementById(id);
@@ -663,6 +669,7 @@ async function loadVoiceSettings() {
 }
 
 async function saveVoiceSettings() {
+    if (voiceSettingsSaving) return;
     const anthropicInput = voiceEl('voiceAnthropicKey');
     const sttInput = voiceEl('voiceSttKey');
     const payload = {
@@ -677,6 +684,9 @@ async function saveVoiceSettings() {
     if (anthropicInput.value.trim()) payload.anthropicKey = anthropicInput.value.trim();
     if (sttInput.value.trim()) payload.sttKey = sttInput.value.trim();
 
+    const saveButton = voiceEl('voiceSettingsSaveBtn');
+    voiceSettingsSaving = true;
+    if (saveButton) saveButton.disabled = true;
     voiceSettingsMessage('Bajarilmoqda...', false);
     try {
         const data = await callBackend(payload);
@@ -693,6 +703,8 @@ async function saveVoiceSettings() {
         // Either way, so a key never lingers in the page.
         anthropicInput.value = '';
         sttInput.value = '';
+        voiceSettingsSaving = false;
+        if (saveButton) saveButton.disabled = false;
     }
 }
 

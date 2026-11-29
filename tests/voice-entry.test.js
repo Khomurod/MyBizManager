@@ -474,6 +474,7 @@ test('a card whose draft is gone and whose rows are not in the ledger is settled
   press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
   const text = lastEdit(gas).text;
   assert.ok(text.includes('hech narsa saqlanmagan va endi saqlanmaydi'), text);
+  assert.ok(text.includes('yangiroq kartasi') && text.includes('qayta yuboring'), text);
   assert.ok(text.indexOf('yangiroq kartasi') < text.indexOf('qayta yuboring'), 'a newer card of the note comes before a resend');
   assert.strictEqual(buttons(lastEdit(gas)).length, 0);
 });
@@ -636,6 +637,27 @@ test('a void made by "Bekor qilish" holds while the record fills up, so the conf
   assert.ok(/to'la/.test(full || ''), 'the record was full: ' + full);
   assert.ok(lastEdit(gas).text.includes('Bekor qilindi'), lastEdit(gas).text);
   assert.strictEqual(transactions(gas).length, 0, 'the cancelled request was not dropped to make room');
+});
+
+test('a cancel that cannot be made to hold (a full void record) leaves the draft, and does not say "Bekor qilindi"', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm, cancel] = buttons(card);
+  gas.resetRequestMemos_();
+  const doc = gas.appDoc_();
+  for (let i = 0; i < gas.BULK_VOID_MAX; i++) gas.voidBulkRequest_(doc, 'wv_1764400000000_fill' + String(i).padStart(4, '0'));
+
+  const editsBefore = edits(gas).length;
+  press(gas, cancel.callback_data, OWNER_ID, plain(card.text));
+  assert.strictEqual(edits(gas).length, editsBefore, 'the card and its buttons stay');
+  const told = sends(gas).pop().text;
+  assert.ok(told.includes("bajarib bo'lmadi"), told);
+  assert.strictEqual(JSON.parse(gas.__cache[draftKeys(gas)[0]]).state, 'pending', 'the draft is still there');
+
+  // The owner can still decide: a confirmation saves it once.
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  assert.ok(lastEdit(gas).text.includes('Saqlandi'), lastEdit(gas).text);
+  assert.strictEqual(transactions(gas).length, 1);
 });
 
 test('a voice message whose claim cannot be read is not heard: nothing is paid for, and the owner is told', () => {
@@ -1763,6 +1785,45 @@ test('a pick from a card that has moved on leaves the card as it is', () => {
   assert.strictEqual(transactions(gas).length, 1);
 });
 
+test('a late "cancel" of the draft a pick replaced leaves the card, which may be saved, as it is', () => {
+  const gas = boot({ script: { claude: claudeAnswer([rentEntry({ object: 'Alisher aka' })]) } });
+  const card = dictate(gas);
+  const oldCancel = cancelOf(card);
+  const [, salon] = picksOf(card);
+  press(gas, salon.callback_data, OWNER_ID, plain(card.text));
+  const picked = lastEdit(gas);
+  press(gas, confirmOf(picked).callback_data, OWNER_ID, plain(picked.text));
+  const saved = lastEdit(gas);
+  assert.ok(saved.text.includes('Saqlandi'));
+  const editsBefore = edits(gas).length;
+
+  press(gas, oldCancel.callback_data, OWNER_ID, plain(saved.text));
+  assert.strictEqual(edits(gas).length, editsBefore, 'the saved card is not overwritten');
+  const told = sends(gas).pop().text;
+  assert.ok(told.includes('amalda emas'), told);
+  assert.ok(!/saqlanmadi|qayta yuboring/.test(told), 'nothing is said of what was saved');
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
+test('a card redrawn after its first press was cut short does not promise a report it may not have queued', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm] = buttons(card);
+  // Saved, and then the press was cut short before the card was redrawn.
+  const show = gas.voiceShowTelegram_;
+  gas.voiceShowTelegram_ = () => { throw new Error('cut short'); };
+  try { press(gas, confirm.callback_data, OWNER_ID, plain(card.text)); } catch (error) { /* the press died */ }
+  gas.voiceShowTelegram_ = show;
+  assert.strictEqual(transactions(gas).length, 1);
+
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  const redrawn = lastEdit(gas).text;
+  assert.ok(redrawn.includes('Saqlandi'), redrawn);
+  assert.ok(!redrawn.includes('hisobot alohida yuboriladi'), 'whether a report was queued is not known');
+  assert.ok(redrawn.includes('Avvalgi urinishda saqlangan'), redrawn);
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
 test('a reply to a card whose draft is gone does not advise sending the note again', () => {
   const gas = boot({ script: { telegram: countingTelegram() } });
   dictate(gas);
@@ -1806,12 +1867,15 @@ test('the tenants offered for a payment are those of its own month', () => {
   const gas = boot();
   const context = {
     period: '2026-11',
-    tenants: [{ name: 'Left in October', endPeriod: '2026-10' }, { name: 'Gone', active: false }, { name: 'Here' }]
+    tenants: [
+      { name: 'Left in October', endPeriod: '2026-10' }, { name: 'Gone', active: false },
+      { name: 'From November', startPeriod: '2026-11' }, { name: 'Here' }
+    ]
   };
   const offer = period => Array.from(gas.voiceObjectOffer_(context, [{ fix: 'object', type: 'Income', period }]).names);
-  assert.deepStrictEqual(offer('2026-10'), ['Left in October', 'Here'], 'an October payment from an October tenant');
-  assert.deepStrictEqual(offer('2026-11'), ['Here']);
-  assert.deepStrictEqual(offer(''), ['Here'], 'no month of its own: the current one');
+  assert.deepStrictEqual(offer('2026-10'), ['Left in October', 'Here'], 'an October payment: not a tenant who begins in November');
+  assert.deepStrictEqual(offer('2026-11'), ['From November', 'Here']);
+  assert.deepStrictEqual(offer(''), ['From November', 'Here'], 'no month of its own: the current one');
 });
 
 test('a card with no button that still does not fit says so in a few words', () => {

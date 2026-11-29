@@ -1350,7 +1350,10 @@ carries each correction in a `<correction>` element and the instructions say
 a correction overrides the note where they disagree and the full corrected
 list is answered. Both end in `voiceSwapDraft_`: under the lock, the old draft
 is replaced only if it is still byte for byte what was read when the work
-began, under a new draft id; otherwise the change is dropped and said so.
+began, under a new draft id; otherwise the change is dropped and said so. A
+pick also points `vcard_` at the new id inside that step, because its card is
+redrawn in place: a late confirm or cancel of the replaced draft finds the card
+showing another draft and leaves it alone.
 
 **The web side.** The dialog records with `MediaRecorder` (WebM/Opus in
 Chromium and Firefox, MP4/AAC in Safari, 32 kbit/s, 120 s at most), or takes

@@ -721,8 +721,11 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       await page.evaluate(() => showSettingsSection('telegram'));
       await page.evaluate(() => {
         const real = window.callBackend;
+        window.voiceSaves = [];
         window.callBackend = (payload, ...rest) => {
           if (!payload || payload.action !== 'save_voice_settings') return real(payload, ...rest);
+          window.voiceSaves.push(payload.parseModel);
+          if (window.voiceSaves.length > 1) return real(payload, ...rest);
           return new Promise(resolve => { window.releaseVoiceSave = () => resolve(real(payload, ...rest)); });
         };
       });
@@ -730,11 +733,20 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       await page.click('#voiceSettingsSaveBtn');
       await page.waitForFunction(() => typeof window.releaseVoiceSave === 'function');
       await page.fill('#voiceParseModel', 'claude-model-b');
+      // One save at a time: a second one is not sent while the first is out.
+      assert.strictEqual(await page.isDisabled('#voiceSettingsSaveBtn'), true);
+      await page.evaluate(() => saveVoiceSettings());
+      assert.deepStrictEqual(await page.evaluate(() => window.voiceSaves), ['claude-model-a']);
       await page.focus('#voiceSttModel');
       await page.evaluate(() => window.releaseVoiceSave());
       await page.waitForFunction(() => /saqlandi/.test(document.getElementById('voiceSettingsMessage').textContent));
 
       assert.strictEqual(await page.inputValue('#voiceParseModel'), 'claude-model-b', 'the newer edit stays');
+      // ...and is saved by the next press.
+      assert.strictEqual(await page.isDisabled('#voiceSettingsSaveBtn'), false);
+      await page.click('#voiceSettingsSaveBtn');
+      await page.waitForFunction(() => window.voiceSaves.length === 2);
+      assert.deepStrictEqual(await page.evaluate(() => window.voiceSaves), ['claude-model-a', 'claude-model-b']);
       assert.deepStrictEqual(pageErrors, []);
     } finally {
       await context.close();

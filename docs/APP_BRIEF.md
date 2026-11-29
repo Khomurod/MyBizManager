@@ -261,7 +261,9 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   if it arrives later, and the next press is a submission of its own. A
   recording started while the one before it is still being read is the one
   answered; the earlier one is dropped. In the settings card, a model name
-  typed while a save is on its way is kept, not replaced by the saved one. The
+  typed while a save is on its way is kept, not replaced by the saved one, and
+  saves go one at a time (the button waits for the answer, the fields stay
+  editable), so an older answer cannot put back a superseded model. The
   same flow exists in the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
   🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
@@ -318,7 +320,7 @@ both, since neither is true any more.
 **A card is fixed on the card.** A draft with a problem is a "✏️ Tuzatish
 kerak" card with no "Tasdiqlash" button and is stored all the same. When the
 problem is whose payment it is, the card offers the tenants of that entry's
-month as buttons (`bot_ov_t:<draft>:<n>`; for an expense, the general money
+month (begun by then, not ended before it) as buttons (`bot_ov_t:<draft>:<n>`; for an expense, the general money
 its method names first), and a press rebuilds the entry with that object
 through every check a new note gets. Any card, confirmable or not, is corrected by
 **replying to it**, typed or spoken: "summa 600 dollar", "bu oktyabr uchun".
@@ -359,15 +361,21 @@ resend. "Bekor qilish" first asks the ledger too (a confirmation let through
 beside a refused one can have written while the draft still read "pending":
 then the card shows it saved), and otherwise voids the request id the same
 way, so a confirmation let through before the cancel cannot write after the
-card says "Bekor qilindi". A draft that a correction or a picked object
+card says "Bekor qilindi"; the void comes before the draft is dropped, so a
+cancel whose void cannot be made (a full record) changes nothing, and any
+press that cannot be decided says to press again in a minute with the card
+left as it was. A draft that a correction or a picked object
 replaces is voided as it is replaced (`voiceSwapDraft_`), once the ledger
 holds none of its rows, so the old entries and the corrected ones can never
 both be saved; a confirmation let through beside the claim-holder says nothing
 on the card when it is refused, the holder's outcome being the card's; a press
-after a save whose answer was lost shows "Avvalgi urinishda saqlangan" and
-does not promise the group report. A reply to a card whose draft is gone, and
-a tap on a pick button whose draft is gone, change nothing and do not say to
-send the note again (the card may have been replaced by one that was saved).
+after a save whose answer was lost, and a redraw of a saved card whose first
+press was cut short, show "Avvalgi urinishda saqlangan" and do not promise the
+group report. A reply to a card whose draft is gone, and a tap on a pick button
+whose draft is gone, change nothing and do not say to send the note again (the
+card may have been replaced by one that was saved). A pick points its card at
+the new draft inside the swap (`vcard_`), so a late "Tasdiqlash" or "Bekor
+qilish" of the draft it replaced leaves the card as it is too.
 A voice message whose "heard once" mark cannot be read or taken is not
 processed: nothing paid is started, and the owner is told the message could
 not be checked, that an earlier card for it may exist, and to look at that
@@ -1523,11 +1531,14 @@ composes the message from data it already stored.
   database refused a write made under the lock. When the write was stored but
   its answer was lost (a timeout), or when the lost write came after the
   message was claimed (the draft of a note, the swap of a correction), the
-  redelivery finds the claim and stops: the owner gets no card, or the old
-  card stays as it was. Nothing is saved and no second card is made; sending
-  the message again is a new message and is heard normally. A claim is not
-  made retakeable, because that would let two deliveries both pay and both
-  make a card.
+  redelivery finds the claim and stops. That message itself then saves nothing
+  and makes no second card. For a new note the owner gets no card, and sending
+  the note again is a new message, heard normally. For a correction the old
+  card stays as it was and is still the card to use: it may be confirmed (or
+  already have been), so the owner is not told that nothing was saved or to
+  send the original note again; the correction can be replied again, and
+  Tarix says what was saved. A claim is not made retakeable, because that
+  would let two deliveries both pay and both make a card.
 - **The recording, the transcript and the tenant names leave the system.**
   The audio goes to Google together with the list of tenant names (so they are
   spelt the app's way; always `store: false`, including on the retry), the
