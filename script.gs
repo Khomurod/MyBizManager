@@ -19333,8 +19333,14 @@ var VOICE_AUDIO_TYPES = {
 var VOICE_NOT_CONFIGURED_MESSAGE =
   "Ovozli kiritish hali sozlanmagan. Sozlamalar → Telegram → Ovozli kiritish bo'limida kalitlarni kiriting.";
 
+// What is known when the "heard once" claim cannot be read or taken: this
+// delivery started nothing. Whether an earlier delivery of the same message
+// already made a card is not known, so neither "nothing was saved" nor a bare
+// "send it again" is said.
 var VOICE_CLAIM_FAILED_MESSAGE =
-  "⚠️ Xabarni hozir qabul qila olmadim, undan hech narsa saqlanmadi. Bir daqiqadan keyin qayta yuboring.";
+  "⚠️ Bu xabarni hozir tekshira olmadim, shuning uchun uni ishlamadim. Unga karta allaqachon kelgan bo'lishi " +
+  "mumkin: kelgan bo'lsa, o'sha kartadan foydalaning. Kelmagan bo'lsa, Tarixni tekshirib, bir daqiqadan keyin " +
+  "qayta yuboring.";
 
 // ------------------------------------------------------------------ settings
 
@@ -19704,10 +19710,19 @@ function voiceEntrySchema_() {
   };
 }
 
-/** What the reader is told about today and about who the tenants are. */
-function voiceContext_(doc) {
+/**
+ * What the reader is told about today and about who the tenants are.
+ *
+ * `asOf` (`{ today, period }`, kept with a draft) is the day the note was
+ * first read. A correction or a picked object is read as of that day, so
+ * "summa 600 dollar" said after midnight on the 1st does not move a payment
+ * whose month the note never named into the new month. The tenants are
+ * always read afresh.
+ */
+function voiceContext_(doc, asOf) {
   var tenants = configuredTenants_(doc);
-  var period = currentPeriod_();
+  var kept = asOf && isCanonicalPeriod_(asOf.period) && /^\d{4}-\d{2}-\d{2}$/.test(String(asOf.today || ""));
+  var period = kept ? asOf.period : currentPeriod_();
   var names = [];
   var lines = [];
   for (var i = 0; i < tenants.length; i++) {
@@ -19717,7 +19732,7 @@ function voiceContext_(doc) {
     lines.push("- " + JSON.stringify(tenants[i].name) + (past ? " (former tenant)" : ""));
   }
   return {
-    today: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd"),
+    today: kept ? String(asOf.today) : Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd"),
     period: period,
     tenants: tenants,
     tenantNames: names,
@@ -19880,14 +19895,15 @@ function normalizeVoiceEntries_(context, rawEntries) {
       amount = currency === "USD" ? Math.round(amount * 100) / 100 : Math.round(amount);
     }
 
-    // No month said is the current month. A month said in a form that is not
-    // a period ("noyabr") is not: replacing it with today's would move the
-    // payment to another month without a word on the card.
+    // The reader answers the current period itself when no month was said, so
+    // an empty answer is not "no month said": it is a month nobody named.
+    // Neither it nor a month in a form that is not a period ("noyabr") is
+    // replaced with today's: that would move the payment to another month
+    // without a word on the card.
     var saidPeriod = String(raw.period === undefined || raw.period === null ? "" : raw.period)
       .replace(/^\s+|\s+$/g, "");
-    var period = context.period;
-    if (isCanonicalPeriod_(saidPeriod)) period = saidPeriod;
-    else if (saidPeriod && !problem) problem = "Davr aniqlanmadi: " + saidPeriod.slice(0, 40);
+    var period = isCanonicalPeriod_(saidPeriod) ? saidPeriod : "";
+    if (!period && !problem) problem = saidPeriod ? "Davr aniqlanmadi: " + saidPeriod.slice(0, 40) : "Oy aniqlanmadi.";
 
     var entry = {
       kind: BULK_KIND_ORDINARY,
@@ -19997,7 +20013,8 @@ function finishVoiceDraft_(doc, context, transcript, rawEntries, modelNote, corr
     status: "success", transcript: transcript, entries: entries, note: note, canConfirm: canConfirm,
     overflow: overflow, offer: overflow ? null : voiceObjectOffer_(context, entries),
     raw: raw.slice(0, VOICE_MAX_ENTRIES), modelNote: String(modelNote || ""),
-    corrections: Array.isArray(corrections) ? corrections.slice() : []
+    corrections: Array.isArray(corrections) ? corrections.slice() : [],
+    asOf: { today: context.today, period: context.period }
   };
 }
 
@@ -20021,10 +20038,12 @@ function voiceObjectOffer_(context, entries) {
     if (entries[i].fix !== "object") continue;
     var names = [];
     if (entries[i].type === "Expense") names.push(tenantPaidExpenseSource_(entries[i].method));
+    // Whose the entry's own month is: an October payment from a tenant who
+    // left in October is offered on a November card, as the save accepts it.
+    var month = isCanonicalPeriod_(entries[i].period) ? entries[i].period : context.period;
     for (var t = 0; t < context.tenants.length && names.length < VOICE_PICK_MAX_OPTIONS; t++) {
       var tenant = context.tenants[t];
-      var past = tenant.active === false ||
-        (tenant.endPeriod && comparePeriods_(context.period, tenant.endPeriod) > 0);
+      var past = tenant.endPeriod ? comparePeriods_(month, tenant.endPeriod) > 0 : tenant.active === false;
       if (!past) names.push(tenant.name);
     }
     return names.length ? { entry: i, names: names } : null;
@@ -20215,7 +20234,7 @@ function voiceEntryLines_(entry, index, total, commentLimit, withNotes) {
     (entry.type === "Income" ? "🟢 <b>Kirim</b>" : "🔴 <b>Chiqim</b>");
   lines.push(head + " — " + escapeTelegramHtml_(entry.tenant || entry.heard || "?"));
   lines.push("💵 <b>" + voiceFormatAmount_(entry.amount) + " " + entry.currency + "</b> · " + entry.method);
-  lines.push("📅 " + escapeTelegramHtml_(formatPeriodLabel_(entry.period) || entry.period));
+  lines.push("📅 " + escapeTelegramHtml_(formatPeriodLabel_(entry.period) || entry.period || "?"));
   var comment = String(entry.comment || "");
   if (commentLimit < 0) comment = "";
   else if (commentLimit && comment.length > commentLimit) comment = comment.slice(0, commentLimit) + "…";
@@ -20336,6 +20355,9 @@ function buildVoiceCardText_(draft, state, extra) {
   if (state !== "blocked") return text;
   if (text.length > TELEGRAM_MAX_TEXT_LENGTH) text = voiceCardText_(draft, state, extra, "", 60);
   if (text.length > TELEGRAM_MAX_TEXT_LENGTH) text = voiceCardText_(draft, state, extra, "", -1);
+  // Still too long (many long names, each shown twice): Telegram would refuse
+  // it and leave the owner with "working on it". It never had a button.
+  if (text.length > TELEGRAM_MAX_TEXT_LENGTH) text = VOICE_TOO_LONG_TEXT;
   return text;
 }
 
@@ -20418,8 +20440,8 @@ function voiceCardKey_(chatId, messageId) {
 function isVoiceCorrection_(message, chatId, cache) {
   var reply = message && message.reply_to_message;
   if (!reply || !reply.message_id) return false;
-  var text = String(message.text || "");
-  if (!isVoiceTelegramMessage_(message) && (!/\S/.test(text) || text.charAt(0) === "/")) return false;
+  var text = String(message.text || "").replace(/^\s+/, "");
+  if (!isVoiceTelegramMessage_(message) && (!text || text.charAt(0) === "/")) return false;
   if (!voiceParseReady_()) return false;
   return !!cache.get(voiceCardKey_(chatId, reply.message_id));
 }
@@ -20455,7 +20477,8 @@ function voiceStoredDraft_(draft) {
     raw: draft.raw || [],
     modelNote: draft.modelNote || "",
     corrections: draft.corrections || [],
-    fixes: Number(draft.fixes) || 0
+    fixes: Number(draft.fixes) || 0,
+    asOf: draft.asOf || null
   });
 }
 
@@ -20468,12 +20491,14 @@ function voiceUnofferableText_(draft) {
   if (draft.overflow) return buildVoiceCardText_(draft, "blocked");
   if (voiceCardFits_(draft)) return "";
   if (draft.canConfirm === false) return buildVoiceCardText_(draft, "blocked");
-  return [
-    "⚠️ <b>Xabar juda uzun</b> — hech narsa saqlanmadi",
-    "Yozuvlar bitta kartaga to'liq sig'madi, shuning uchun tasdiqlashga berilmadi. " +
-    "Qisqaroq qismlarga bo'lib yuboring."
-  ].join("\n\n");
+  return VOICE_TOO_LONG_TEXT;
 }
+
+var VOICE_TOO_LONG_TEXT = [
+  "⚠️ <b>Xabar juda uzun</b> — hech narsa saqlanmadi",
+  "Yozuvlar bitta kartaga to'liq sig'madi, shuning uchun tasdiqlashga berilmadi. " +
+  "Qisqaroq qismlarga bo'lib yuboring."
+].join("\n\n");
 
 /** Puts a draft on the card at `messageId` (or a new message), stored under a new id. */
 function voiceOfferDraft_(cache, chatId, fromId, messageId, draft) {
@@ -20490,14 +20515,23 @@ function voiceOfferDraft_(cache, chatId, fromId, messageId, draft) {
  * what was read (`seen`) when the work on it began. Under the lock, so a press
  * of "Tasdiqlash" or "Bekor qilish" in the meantime wins and the change is
  * dropped: the change was made to a card that no longer exists.
+ *
+ * The draft that is replaced is voided (`voidBulkRequest_`), once the ledger
+ * holds none of its rows: a confirmation of it that was let through earlier
+ * and is still on its way is refused when it gets there, so the old entries
+ * and the corrected ones can never both be saved. If the ledger does hold its
+ * rows, the draft was saved after all and is not replaced.
  */
-function voiceSwapDraft_(cache, key, seen, fromId, next) {
+function voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next) {
   return voiceLocked_(function () {
     if (cache.get(key) !== seen) return "";
+    var oldBase = voiceRequestBase_(fromId, draftId);
+    if (voiceDraftWasSaved_(doc, oldBase)) return "";
+    voidBulkRequest_(doc, oldBase);
     cache.remove(key);
-    var draftId = Utilities.getUuid().split("-").join("");
-    cache.put(voiceDraftKey_(fromId, draftId), voiceStoredDraft_(next), VOICE_DRAFT_TTL_SECONDS);
-    return draftId;
+    var nextId = Utilities.getUuid().split("-").join("");
+    cache.put(voiceDraftKey_(fromId, nextId), voiceStoredDraft_(next), VOICE_DRAFT_TTL_SECONDS);
+    return nextId;
   });
 }
 
@@ -20643,7 +20677,10 @@ function handleVoiceCorrection_(message, chatId, fromId, doc, cache) {
   var seen = cache.get(key);
   var draft = safeParseJSON_(seen, null);
   if (!draft || !Array.isArray(draft.entries)) {
-    sendTelegramMessage_(chatId, "⌛ Bu kartaning muddati o'tgan, uni tuzatib bo'lmaydi. Xabarni qayta yuboring.");
+    // The card may have been replaced by a corrected one, or saved: what became
+    // of it is not known here, so the note is not to be sent again on this word.
+    sendTelegramMessage_(chatId, "⌛ Bu kartaga tuzatish qo'llanmadi: uning qoralamasi endi yo'q (muddati o'tgan " +
+      "yoki karta almashtirilgan). Eng so'nggi kartaga javob yozing; saqlangan-saqlanmaganini Tarixda tekshiring.");
     return;
   }
   if (draft.state === "saved") {
@@ -20682,7 +20719,7 @@ function handleVoiceCorrection_(message, chatId, fromId, doc, cache) {
 
   var next;
   try {
-    var context = voiceContext_(doc);
+    var context = voiceContext_(doc, draft.asOf);
     var correction;
     if (voice) {
       var heard = voiceTranscribe_(voiceDownloadTelegramFile_(voice.file_id), voice.mime_type || "audio/ogg", context);
@@ -20713,7 +20750,12 @@ function handleVoiceCorrection_(message, chatId, fromId, doc, cache) {
     return;
   }
 
-  var nextId = voiceSwapDraft_(cache, key, seen, fromId, next);
+  var nextId;
+  try {
+    nextId = voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next);
+  } catch (swapError) {
+    return failed("Tuzatishni hozir qo'llab bo'lmadi. Bir daqiqadan keyin tuzatishni qayta yozing.");
+  }
   if (!nextId) {
     return failed("Karta shu orada saqlandi yoki bekor qilindi, shuning uchun tuzatish qo'llanmadi.");
   }
@@ -20740,7 +20782,11 @@ function handleVoicePick_(callback, chatId, data, doc, fromId, cache) {
   var seen = cache.get(key);
   var draft = safeParseJSON_(seen, null);
   if (!draft || !Array.isArray(draft.entries)) {
-    voiceShowTelegram_(chatId, messageId, "⌛ Bu kartaning muddati o'tgan. Hech narsa saqlanmadi — xabarni qayta yuboring.");
+    // The card is left as it is: it may already show the draft this pick
+    // made (a second tap), and that one may be saved. A card with a choice to
+    // make never had a confirm button, so nothing is claimed either way.
+    sendTelegramMessage_(chatId, "Bu tanlov endi amalda emas: karta o'zgargan yoki muddati o'tgan. " +
+      "Kartadagi joriy tugmalardan foydalaning.");
     return;
   }
   var offer = draft.offer;
@@ -20760,7 +20806,7 @@ function handleVoicePick_(callback, chatId, data, doc, fromId, cache) {
   var corrections = (Array.isArray(draft.corrections) ? draft.corrections : [])
     .concat([(offer.entry + 1) + "-yozuvning obyekti: " + name]);
 
-  var next = finishVoiceDraft_(doc, voiceContext_(doc), draft.transcript, raw, draft.modelNote, corrections);
+  var next = finishVoiceDraft_(doc, voiceContext_(doc, draft.asOf), draft.transcript, raw, draft.modelNote, corrections);
   next.fixes = Number(draft.fixes) || 0;
   var refusal = voiceUnofferableText_(next);
   if (refusal) {
@@ -20773,7 +20819,13 @@ function handleVoicePick_(callback, chatId, data, doc, fromId, cache) {
     if (dropped) voiceShowTelegram_(chatId, messageId, refusal);
     return;
   }
-  var nextId = voiceSwapDraft_(cache, key, seen, fromId, next);
+  var nextId;
+  try {
+    nextId = voiceSwapDraft_(doc, cache, key, seen, fromId, draftId, next);
+  } catch (swapError) {
+    sendTelegramMessage_(chatId, "⚠️ Tanlovni hozir qo'llab bo'lmadi, karta o'zgarmadi. Bir daqiqadan keyin yana bosing.");
+    return;
+  }
   if (!nextId) return;
   voiceShowTelegram_(chatId, messageId, buildVoiceCardText_(next, voiceDraftCardState_(next)), voiceDraftKeyboard_(nextId, next));
   cache.put(voiceCardKey_(chatId, messageId), nextId, VOICE_DRAFT_TTL_SECONDS);
@@ -20869,6 +20921,16 @@ function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
     }
 
     if (!confirm) {
+      // A confirmation let through beside a first one that was refused can
+      // have written while the draft still reads "pending": its rows are
+      // saved, and "Bekor qilindi" would be false.
+      if (voiceDraftWasSaved_(doc, requestBase)) {
+        draft.state = "saved";
+        delete draft.savingAt;
+        delete draft.savingBy;
+        cache.put(key, JSON.stringify(draft), VOICE_DRAFT_TTL_SECONDS);
+        return { action: "saved", draft: draft };
+      }
       cache.remove(key);
       // "Bekor qilindi" stays true: a confirmation let through earlier and
       // still on its way to the ledger is refused when it gets there.
@@ -21014,7 +21076,11 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
     // another press, and a refusal says why in the first line. A save that
     // *threw* may have written: the claim is left to expire by itself, and
     // the next press of "Tasdiqlash" is the same submission either way.
-    if (!result.uncertain && claim.owner) voiceReleaseClaim_(cache, key, draft.savingBy);
+    // A press let through beside the one that holds the claim says nothing on
+    // the card: the holder may be writing, and a "Saqlanmadi" drawn now could
+    // land after its "saved". The holder's outcome is the card's.
+    if (!claim.owner) return;
+    if (!result.uncertain) voiceReleaseClaim_(cache, key, draft.savingBy);
     voiceShowTelegram_(chatId, messageId,
       buildVoiceCardText_(draft, "pending", result.uncertain
         ? "Saqlangani noma'lum. «Tasdiqlash»ni yana bosing — yozuv ikki marta saqlanmaydi."
@@ -21049,8 +21115,10 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
 
   // The owner is told first: the save is what they are waiting for. A report
   // that could not be queued is said, not promised.
+  // A duplicate is a press after a save whose answer was lost: whether that
+  // save queued its report is not known, so it is not promised.
   voiceShowTelegram_(chatId, messageId,
-    buildVoiceCardText_(draft, queued || result.duplicate ? "saved" : "saved_unreported"));
+    buildVoiceCardText_(draft, queued ? "saved" : result.duplicate ? "saved_earlier" : "saved_unreported"));
   if (queued) drainJobQueueQuietly_(doc, null);
 }
 

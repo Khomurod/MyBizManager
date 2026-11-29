@@ -208,6 +208,7 @@
         return step;
       }
       var deferredNow = sendDeferred(tape, options);
+      var underLease = leasesLeftHeld(tape).length > 0;
       // What was cached under the script lock is stored before the lock is
       // let go. On Apps Script a cache write is immediate, and code relies on
       // it: a claim written under the lock must be there for the next holder.
@@ -218,6 +219,10 @@
       if (releasesLease(step.pending.key) && await deferredNow) throw lostUnderLock();
       var answer = options.perform(step.pending.request);
       var settled = await Promise.all([answer, deferredNow]);
+      // The same for a write under the lock that went out with some other I/O
+      // inside the lock (a read): the run stops at once, before the code that
+      // follows the write, so the release never goes out without it.
+      if (underLease && settled[1]) throw lostUnderLock();
       tape.io.push({ key: step.pending.key, response: settled[0] });
     }
   }
@@ -230,7 +235,9 @@
       if (tape.runs >= maxRuns) throw new Error('Replay: more than ' + maxRuns + ' runs for one request');
       var step = runOnce(tape, options.makeGlobals, options.invoke);
       var lost = sendDeferredSync(tape, options);
-      if (step.pending && lost && releasesLease(step.pending.key)) throw lostUnderLock();
+      if (step.pending && lost && (releasesLease(step.pending.key) || leasesLeftHeld(tape).length > 0)) {
+        throw lostUnderLock();
+      }
       if (!step.pending) {
         step.runs = tape.runs;
         step.ios = tape.io.length;

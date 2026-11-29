@@ -596,6 +596,9 @@ function installEdgeRuntime(sandbox, supabase, cacheStore, options) {
     return recorded;
   };
   const cacheAnswer = request => {
+    // A test may make the database refuse a cache call (`gas.__edgeCacheFault`).
+    const fault = sandbox.__edgeCacheFault && sandbox.__edgeCacheFault(request);
+    if (fault) return fault;
     const parsed = new URL(request.url);
     const keyFilter = parsed.searchParams.get('key');
     const key = keyFilter ? decodeURIComponent(keyFilter.replace(/^eq\./, '')) : '';
@@ -663,7 +666,9 @@ function installEdgeRuntime(sandbox, supabase, cacheStore, options) {
           makeGlobals: ctx => edgeShims.createEdgeGlobals(ctx, env),
           invoke: G => factory(G)[name](event),
           perform,
-          performDeferred: requests => requests.forEach(perform)
+          // An answer per request, in order, as index.ts gives them: a write
+          // the database refused is seen, as it is in production.
+          performDeferred: requests => requests.map(perform)
         });
       } finally {
         // As index.ts does: a lease a failed run kept is handed back.

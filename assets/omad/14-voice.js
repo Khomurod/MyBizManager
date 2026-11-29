@@ -288,6 +288,10 @@ async function toggleVoiceRecording() {
     voiceRecorder = recorder;
     voiceStream = stream;
     voiceStartedAt = startedAt;
+    // A new recording is what the owner wants answered: an earlier one still
+    // being read when this began is dropped, rather than answered and this
+    // one dropped in its place.
+    voiceSeq++;
     recorder.start();
 
     renderVoiceRecording();
@@ -666,6 +670,9 @@ async function saveVoiceSettings() {
         sttModel: voiceEl('voiceSttModel').value.trim(),
         parseModel: voiceEl('voiceParseModel').value.trim()
     };
+    // What each field said when it was sent: one typed into after that still
+    // holds an edit the server has not seen.
+    const sent = voiceModelInputs().map(input => [input, input.value]);
     // A blank field keeps the stored key, so only a typed one is sent.
     if (anthropicInput.value.trim()) payload.anthropicKey = anthropicInput.value.trim();
     if (sttInput.value.trim()) payload.sttKey = sttInput.value.trim();
@@ -674,7 +681,9 @@ async function saveVoiceSettings() {
     try {
         const data = await callBackend(payload);
         // Saved: what the server now holds is what the fields should show.
-        if (isSuccessResponse(data)) voiceModelInputs().forEach(input => { delete input.dataset.dirty; });
+        if (isSuccessResponse(data)) {
+            sent.forEach(([input, value]) => { if (input.value === value) delete input.dataset.dirty; });
+        }
         if (data && data.settings) renderVoiceSettings(data.settings);
         voiceSettingsMessage(isSuccessResponse(data) ? 'Sozlamalar saqlandi.' : ((data && data.message) || 'Xatolik yuz berdi.'),
             !isSuccessResponse(data));

@@ -392,6 +392,9 @@ test('a save that threw is "unknown", and the next press is the same submission'
   gas.createTransactionBulk_ = write;
   press(gas, buttons(unsure)[0].callback_data, OWNER_ID, plain(unsure.text));
   assert.ok(lastEdit(gas).text.includes('Saqlandi'));
+  // Whether the first attempt queued its report is not known: it is not promised.
+  assert.ok(lastEdit(gas).text.includes('Avvalgi urinishda saqlangan'), lastEdit(gas).text);
+  assert.ok(!lastEdit(gas).text.includes('hisobot alohida yuboriladi'));
   assert.strictEqual(transactions(gas).length, 1);
 });
 
@@ -411,8 +414,12 @@ test('a confirmation let through beside one still writing cannot give that one\'
   setDraft(gas, { state: 'saving', savingAt: Date.now(), savingBy: 'the-first-press' });
   removeSecondTenant(gas);
 
+  const editsBefore = edits(gas).length;
   press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
-  assert.ok(lastEdit(gas).text.includes('Saqlanmadi'), 'the second press was refused');
+  assert.strictEqual(transactions(gas).length, 0, 'the second press was refused');
+  // And it says nothing on the card: the first press may be writing, and its
+  // outcome is the card's. A "Saqlanmadi" drawn now could land after a "saved".
+  assert.strictEqual(edits(gas).length, editsBefore);
   const draft = JSON.parse(gas.__cache[draftKeys(gas)[0]]);
   assert.strictEqual(draft.state, 'saving', 'and the first press still holds its claim');
   assert.strictEqual(draft.savingBy, 'the-first-press');
@@ -624,7 +631,9 @@ test('a voice message whose claim cannot be read is not heard: nothing is paid f
   assert.strictEqual(callsTo(gas, 'generativelanguage.googleapis.com').length, 0);
   assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 0);
   assert.strictEqual(draftKeys(gas).length, 0);
-  assert.ok(sends(gas).pop().text.includes('qabul qila olmadim'));
+  const told = sends(gas).pop().text;
+  assert.ok(told.includes('tekshira olmadim'), told);
+  assert.ok(!told.includes('hech narsa saqlanmadi'), 'an earlier delivery may have made a card');
 
   // Sent again once the cache answers, it is heard.
   gas.doPost(postEvent(update));
@@ -800,7 +809,7 @@ test('fields outside what the ledger knows are brought back inside it', () => {
     script: {
       claude: claudeAnswer([{
         type: 'Refund', object: 'apteka', amount: 1200000.7, currency: 'EUR', method: 'Crypto',
-        period: '', comment: '  ijara   uchun  ', extra: 'ignored'
+        period: PERIOD, comment: '  ijara   uchun  ', extra: 'ignored'
       }])
     }
   });
@@ -812,10 +821,20 @@ test('fields outside what the ledger knows are brought back inside it', () => {
   assert.strictEqual(entry.amount, 1200001);
   assert.strictEqual(entry.currency, 'UZS');
   assert.strictEqual(entry.method, 'Naqd');
-  assert.strictEqual(entry.period, PERIOD, 'no month said is the current month');
+  assert.strictEqual(entry.period, PERIOD);
   assert.strictEqual(entry.comment, 'ijara uchun');
   assert.strictEqual(entry.problem, '');
   assert.strictEqual(result.canConfirm, true);
+});
+
+test('a month the reader left empty is a problem, not the current month', () => {
+  // The reader is told to answer the current month itself when none was said:
+  // an empty answer does not show that none was.
+  const gas = boot({ script: { claude: claudeAnswer([rentEntry({ period: '' })]) } });
+  const result = gas.buildVoiceDraft_(gas.appDoc_(), { text: 'Alisherdan noyabr uchun besh yuz dollar oldim' });
+  assert.strictEqual(result.entries[0].problem, 'Oy aniqlanmadi.');
+  assert.strictEqual(result.entries[0].period, '', 'no month is put in its place');
+  assert.strictEqual(result.canConfirm, false);
 });
 
 test('a month the reader named but did not resolve is a problem, not the current month', () => {
@@ -1216,24 +1235,18 @@ test('audio that is not audio, or far too much of it, is refused before it is se
 });
 
 test('parsing is rate limited: each call is a paid one', () => {
-  const burst = () => {
-    const gas = boot();
-    let refused = 0;
-    for (let i = 0; i < 25; i++) {
-      // The admin key has a ceiling of its own, lower than this one.
-      Object.keys(gas.__cache).filter(k => k.indexOf('rl_auth_key') === 0).forEach(k => { delete gas.__cache[k]; });
-      if (post(gas, { action: 'voice_parse_entry', text: 'Aptekadan 1 mln oldim' }).status === 'error') refused += 1;
-    }
-    const windows = Object.keys(gas.__cache).filter(k => k.indexOf('rl_voice') === 0).length;
-    return { gas, refused, windows };
-  };
-  // The limit is per clock minute. A burst that happened to straddle one is
-  // counted in two windows and proves nothing, so it is simply made again.
-  let run = burst();
-  if (run.windows > 1) run = burst();
-  assert.strictEqual(run.windows, 1);
-  assert.strictEqual(run.refused, 5);
-  assert.strictEqual(callsTo(run.gas, 'anthropic.com').length, 20);
+  const gas = boot();
+  // One clock minute for the whole burst, however slowly the runner goes.
+  gas.rateLimitKey_ = bucketKey => 'rl_' + bucketKey + '_fixed';
+  let refused = 0;
+  for (let i = 0; i < 25; i++) {
+    // The admin key has a ceiling of its own, lower than this one.
+    Object.keys(gas.__cache).filter(k => k.indexOf('rl_auth_key') === 0).forEach(k => { delete gas.__cache[k]; });
+    if (post(gas, { action: 'voice_parse_entry', text: 'Aptekadan 1 mln oldim' }).status === 'error') refused += 1;
+  }
+  assert.deepStrictEqual(Object.keys(gas.__cache).filter(k => k.indexOf('rl_voice') === 0), ['rl_voice_fixed']);
+  assert.strictEqual(refused, 5);
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 20);
 });
 
 // ---------------------------------------------------------------- settings
@@ -1636,3 +1649,184 @@ test('a ledger that cannot be read leaves the card without its notes, not withou
   assert.ok(!card.text.includes('📊'));
   assert.ok(confirmOf(card));
 });
+
+// ---------------------------------------------------- sixth review round
+
+const draftIdOf = button => button.callback_data.split(':').pop();
+/** Writes the stored draft's rows as a confirmation of it would, leaving the draft as it reads. */
+function writeDraftRows(gas, draftId) {
+  gas.resetRequestMemos_();
+  const draft = JSON.parse(gas.__cache[draftKeys(gas)[0]]);
+  const wrote = gas.createTransactionBulk_(gas.appDoc_(), {
+    requestId: gas.voiceRequestBase_(OWNER_ID, draftId), entries: draft.entries.map(gas.voiceBulkEntry_),
+    createdBy: 'telegram_voice', source: gas.TX_SOURCE_TELEGRAM
+  });
+  assert.strictEqual(wrote.status, 'success');
+}
+
+test('"cancel" finds rows a confirmation wrote while the draft still read "pending", and does not say "Bekor qilindi"', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm, cancel] = buttons(card);
+  writeDraftRows(gas, draftIdOf(confirm));
+
+  press(gas, cancel.callback_data, OWNER_ID, plain(card.text));
+  assert.ok(!lastEdit(gas).text.includes('Bekor qilindi'), lastEdit(gas).text);
+  assert.ok(lastEdit(gas).text.includes('Saqlandi'));
+  assert.strictEqual(transactions(gas).length, 1);
+  assert.strictEqual(JSON.parse(gas.__cache[draftKeys(gas)[0]]).state, 'saved');
+});
+
+test('a draft a correction replaced can never write, even by a confirmation already on its way', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm] = buttons(card);
+  const [key] = draftKeys(gas);
+  const seen = gas.__cache[key];
+  // A first press holds the claim; this one is let through beside it.
+  setDraft(gas, { state: 'saving', savingAt: Date.now(), savingBy: 'the-first-press' });
+  const write = gas.createTransactionBulk_;
+  let replaced = '';
+  gas.createTransactionBulk_ = (doc, payload) => {
+    // Before it reaches the ledger, the first press is refused and gives its
+    // claim back, and a correction that read the draft before the claim replaces it.
+    const cache = gas.CacheService.getScriptCache();
+    gas.voiceReleaseClaim_(cache, key, 'the-first-press');
+    assert.strictEqual(cache.get(key), seen, 'the draft reads as the correction saw it');
+    replaced = gas.voiceSwapDraft_(doc, cache, key, seen, OWNER_ID, draftIdOf(confirm), JSON.parse(seen));
+    return write(doc, payload);
+  };
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  gas.createTransactionBulk_ = write;
+
+  assert.ok(replaced, 'the correction went through');
+  assert.strictEqual(transactions(gas).length, 0, 'the replaced draft wrote nothing');
+  assert.deepStrictEqual(draftKeys(gas).map(k => k.split('_').pop()), [replaced]);
+});
+
+test('a correction does not replace a draft whose rows are in the ledger', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm] = buttons(card);
+  const [key] = draftKeys(gas);
+  const seen = gas.__cache[key];
+  writeDraftRows(gas, draftIdOf(confirm));
+  gas.resetRequestMemos_();
+  const swapped = gas.voiceSwapDraft_(gas.appDoc_(), gas.CacheService.getScriptCache(), key, seen, OWNER_ID,
+    draftIdOf(confirm), JSON.parse(seen));
+  assert.strictEqual(swapped, '');
+  assert.strictEqual(gas.__cache[key], seen, 'the saved draft is still there');
+});
+
+test('a pick from a card that has moved on leaves the card as it is', () => {
+  const gas = boot({ script: { claude: claudeAnswer([rentEntry({ object: 'Alisher aka' })]) } });
+  const card = dictate(gas);
+  const [, salon] = picksOf(card);
+  press(gas, salon.callback_data, OWNER_ID, plain(card.text));
+  const picked = lastEdit(gas);
+  press(gas, confirmOf(picked).callback_data, OWNER_ID, plain(picked.text));
+  const saved = lastEdit(gas);
+  assert.ok(saved.text.includes('Saqlandi'));
+  const editsBefore = edits(gas).length;
+
+  // A second tap of the old choice arrives late.
+  press(gas, salon.callback_data, OWNER_ID, plain(saved.text));
+  assert.strictEqual(edits(gas).length, editsBefore, 'the saved card is not overwritten');
+  const told = sends(gas).pop().text;
+  assert.ok(told.includes('amalda emas'), told);
+  assert.ok(!/saqlanmadi|qayta yuboring/.test(told), 'nothing is said of what was saved');
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
+test('a reply to a card whose draft is gone does not advise sending the note again', () => {
+  const gas = boot({ script: { telegram: countingTelegram() } });
+  dictate(gas);
+  const cardId = edits(gas).pop().message_id;
+  draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
+
+  gas.doPost(postEvent(replyUpdate(cardId, "yo'q, 600 dollar")));
+  const told = sends(gas).pop().text;
+  assert.ok(told.includes("tuzatish qo'llanmadi"), told);
+  assert.ok(!told.includes('qayta yuboring'), 'the card may have been replaced by one that was saved');
+  assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 1, 'nothing is paid for');
+});
+
+test('a correction is read as of the day the note was, so a payment does not move into the new month', () => {
+  const asked = [];
+  const gas = boot({
+    script: {
+      telegram: countingTelegram(),
+      claude: (url, params) => {
+        const prompt = JSON.parse(params.payload).messages[0].content;
+        asked.push(prompt);
+        return claudeAnswer([rentEntry(prompt.includes('<correction>') ? { amount: 600 } : {})]);
+      }
+    }
+  });
+  dictate(gas);
+  const cardId = edits(gas).pop().message_id;
+  assert.ok(asked[0].includes('Current accounting period: ' + PERIOD + '.'));
+  // As if the note had been read on the last day of the month before.
+  const before = { today: '2026-10-31', period: '2026-10' };
+  setDraft(gas, { asOf: before });
+
+  gas.doPost(postEvent(replyUpdate(cardId, 'summa 600 dollar')));
+  assert.strictEqual(asked.length, 2);
+  assert.ok(asked[1].includes("Today's date: 2026-10-31"), asked[1].slice(0, 200));
+  assert.ok(asked[1].includes('Current accounting period: 2026-10.'));
+  assert.deepStrictEqual(JSON.parse(gas.__cache[draftKeys(gas)[0]]).asOf, before, 'and the corrected draft keeps that day');
+});
+
+test('the tenants offered for a payment are those of its own month', () => {
+  const gas = boot();
+  const context = {
+    period: '2026-11',
+    tenants: [{ name: 'Left in October', endPeriod: '2026-10' }, { name: 'Gone', active: false }, { name: 'Here' }]
+  };
+  const offer = period => Array.from(gas.voiceObjectOffer_(context, [{ fix: 'object', type: 'Income', period }]).names);
+  assert.deepStrictEqual(offer('2026-10'), ['Left in October', 'Here'], 'an October payment from an October tenant');
+  assert.deepStrictEqual(offer('2026-11'), ['Here']);
+  assert.deepStrictEqual(offer(''), ['Here'], 'no month of its own: the current one');
+});
+
+test('a card with no button that still does not fit says so in a few words', () => {
+  const gas = boot();
+  const name = 'x'.repeat(200);
+  const entry = {
+    type: 'Income', tenant: '', heard: name, amount: 1, currency: 'UZS', method: 'Naqd', period: PERIOD,
+    comment: 'c'.repeat(300), problem: "Bunday ijarachi ro'yxatda yo'q: " + name
+  };
+  const draft = { transcript: 't'.repeat(2000), entries: Array(10).fill(entry), note: '', canConfirm: false };
+  const text = gas.buildVoiceCardText_(draft, 'blocked');
+  assert.ok(text.length <= gas.TELEGRAM_MAX_TEXT_LENGTH, String(text.length));
+  assert.ok(text.includes('juda uzun'), text.slice(0, 200));
+});
+
+test('a command typed with spaces before it is never taken for a correction', () => {
+  const gas = boot({ script: { telegram: countingTelegram() } });
+  dictate(gas);
+  const cardId = edits(gas).pop().message_id;
+  const cache = gas.CacheService.getScriptCache();
+  const reply = text => ({ text, reply_to_message: { message_id: cardId } });
+  assert.strictEqual(gas.isVoiceCorrection_(reply('  /yangi'), OWNER_ID, cache), false);
+  assert.strictEqual(gas.isVoiceCorrection_(reply('summa 600 dollar'), OWNER_ID, cache), true);
+});
+
+test('on the Edge runtime a claim the database refused stops the update before anything is paid for, so Telegram sends it again',
+  { skip: process.env.MBM_RUNTIME !== 'edge' && 'Edge runtime only' }, () => {
+    const gas = boot();
+    const update = voiceUpdate();
+    gas.__edgeCacheFault = request => (request.method === 'post' && String(request.body || '').indexOf('voice_seen_') !== -1
+      ? { code: 503, headers: {}, text: '' } : null);
+    assert.throws(() => gas.doPost(postEvent(update)), error => error.lostUnderLock === true,
+      'index.ts answers this with 503, and Telegram delivers the update again');
+    assert.strictEqual(callsTo(gas, 'generativelanguage.googleapis.com').length, 0);
+    assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 0);
+    assert.strictEqual(draftKeys(gas).length, 0);
+
+    // Delivered again once the database takes the claim, it is heard once.
+    gas.__edgeCacheFault = null;
+    gas.doPost(postEvent(update));
+    assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 1);
+    assert.strictEqual(draftKeys(gas).length, 1);
+  });

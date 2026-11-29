@@ -678,4 +678,66 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       await context.close();
     }
   });
+  test('a recording started while the one before is still being read is the one answered', async () => {
+    const { page, context, backend, pageErrors } = await openAdmin();
+    try {
+      await page.click('#tab-entry .voice-open-btn');
+      // Each recording's read is held until the test lets it go, and says which one it was.
+      await page.evaluate(() => {
+        window.heldReads = [];
+        window.voiceBlobToBase64 = () => new Promise(resolve => {
+          const name = window.heldReads.length === 0 ? 'QUFBQQ==' : 'QkJCQg==';
+          window.heldReads.push(() => resolve(name));
+        });
+      });
+      const record = async () => {
+        await page.click('#voiceRecordBtn');
+        await page.waitForFunction(() => /To'xtatish/.test(document.getElementById('voiceRecordLabel').textContent));
+        await page.waitForTimeout(900);
+        await page.click('#voiceRecordBtn');
+        await page.waitForFunction(() => !voiceRecorder);
+      };
+      await record();
+      await page.waitForFunction(() => window.heldReads.length === 1);
+      await record();
+      await page.waitForFunction(() => window.heldReads.length === 2);
+      // The first read finishes first.
+      await page.evaluate(() => { window.heldReads[0](); });
+      await page.waitForTimeout(200);
+      await page.evaluate(() => { window.heldReads[1](); });
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+
+      assert.deepStrictEqual(backend.__heard.map(h => h.data), ['QkJCQg=='], 'the second recording, and only it');
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('a model name typed while the settings are being saved is kept, not replaced by the one saved', async () => {
+    const { page, context, pageErrors } = await openAdmin();
+    try {
+      await page.click('#nav-settings');
+      await page.evaluate(() => showSettingsSection('telegram'));
+      await page.evaluate(() => {
+        const real = window.callBackend;
+        window.callBackend = (payload, ...rest) => {
+          if (!payload || payload.action !== 'save_voice_settings') return real(payload, ...rest);
+          return new Promise(resolve => { window.releaseVoiceSave = () => resolve(real(payload, ...rest)); });
+        };
+      });
+      await page.fill('#voiceParseModel', 'claude-model-a');
+      await page.click('#voiceSettingsSaveBtn');
+      await page.waitForFunction(() => typeof window.releaseVoiceSave === 'function');
+      await page.fill('#voiceParseModel', 'claude-model-b');
+      await page.focus('#voiceSttModel');
+      await page.evaluate(() => window.releaseVoiceSave());
+      await page.waitForFunction(() => /saqlandi/.test(document.getElementById('voiceSettingsMessage').textContent));
+
+      assert.strictEqual(await page.inputValue('#voiceParseModel'), 'claude-model-b', 'the newer edit stays');
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
 });

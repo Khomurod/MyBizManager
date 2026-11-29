@@ -182,6 +182,48 @@ test('a cache write made under the lock that was not stored stops the run before
   assert.deepStrictEqual(stored, ['lock', 'release', 'paid'], 'a stored write lets the run go on');
 });
 
+test('a cache write under the lock that went out with a read inside the lock and was lost stops the run there', async () => {
+  // The write is not always flushed by the release: a read inside the lock
+  // (the void record read before it is written) can carry it first.
+  const lock = 'POST https://db.example/rest/v1/rpc/mbm_lock\n{"p_owner":"x_1"}';
+  const backend = log => ({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => {
+      G.defer('POST app_cache', { name: 'early' });
+      G.io(lock, { name: 'lock' });
+      G.defer('DELETE app_cache', { name: 'removal' });
+      G.io('GET https://db.example/rest/v1/app_config', { name: 'read' });
+      G.io('POST https://db.example/rest/v1/rpc/mbm_unlock\n{"p_owner":"x_1"}', { name: 'release' });
+      G.io('POST https://api.example/paid', { name: 'paid' });
+      return 'done';
+    },
+    perform: request => {
+      log.push(request.name);
+      return request.name === 'lock' ? { code: 200, text: '{"acquired":true}' } : { code: 200, text: '{}' };
+    },
+    // Only the write made under the lock is refused.
+    performDeferred: requests => requests.map(r => (r.name === 'removal' ? { code: 503 } : { code: 201 }))
+  });
+
+  const log = [];
+  const tape = executor.createTape();
+  await assert.rejects(executor.run(Object.assign(backend(log), { tape })), error => error.lostUnderLock === true);
+  assert.deepStrictEqual(log, ['lock', 'read'], 'neither the release nor what follows went out');
+  assert.deepStrictEqual(executor.leasesLeftHeld(tape), ['x_1']);
+
+  const sync = [];
+  assert.throws(() => executor.runSync(backend(sync)), error => error.lostUnderLock === true);
+  assert.deepStrictEqual(sync, ['lock'], 'the synchronous loop stops before the read');
+
+  // The same write lost before the lock was taken costs a miss, as outside the lock.
+  const before = [];
+  const out = await executor.run(Object.assign(backend(before), {
+    performDeferred: requests => requests.map(r => (r.name === 'early' ? { code: 503 } : { code: 201 }))
+  }));
+  assert.strictEqual(out.result, 'done');
+  assert.deepStrictEqual(before, ['lock', 'read', 'release', 'paid']);
+});
+
 test('a cache write lost outside the lock costs a miss, not the request', async () => {
   const out = await executor.run({
     makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),

@@ -258,7 +258,10 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   "not saved": the page asks the ledger (`check_voice_save`) first, and says
   "allaqachon saqlangan" when the rows are there. "Not there" is final: the
   server voids that request id as it answers, so the lost attempt is refused
-  if it arrives later, and the next press is a submission of its own. The
+  if it arrives later, and the next press is a submission of its own. A
+  recording started while the one before it is still being read is the one
+  answered; the earlier one is dropped. In the settings card, a model name
+  typed while a save is on its way is kept, not replaced by the saved one. The
   same flow exists in the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
   🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
@@ -314,12 +317,14 @@ both, since neither is true any more.
 
 **A card is fixed on the card.** A draft with a problem is a "✏️ Tuzatish
 kerak" card with no "Tasdiqlash" button and is stored all the same. When the
-problem is whose payment it is, the card offers the current tenants as
-buttons (`bot_ov_t:<draft>:<n>`; for an expense, the general money its method
-names first), and a press rebuilds the entry with that object through every
-check a new note gets. Any card, confirmable or not, is corrected by
+problem is whose payment it is, the card offers the tenants of that entry's
+month as buttons (`bot_ov_t:<draft>:<n>`; for an expense, the general money
+its method names first), and a press rebuilds the entry with that object
+through every check a new note gets. Any card, confirmable or not, is corrected by
 **replying to it**, typed or spoken: "summa 600 dollar", "bu oktyabr uchun".
-The reader is asked again with the note and every correction so far, the
+The reader is asked again with the note and every correction so far, as of
+the day the note was first read (`asOf`, kept with the draft: an amount fixed
+after midnight on the 1st does not move a payment into the new month), the
 corrected card arrives as a new message and the old one says "↪️ Tuzatildi".
 A pick or a correction makes a new draft id (so a new request id), and is
 dropped when the old card was confirmed or cancelled meanwhile: that press
@@ -327,7 +332,8 @@ stands. At most five corrections per card (`VOICE_MAX_CORRECTIONS`), each at
 most 1 000 characters; a reply is a correction only while its card is known
 (`vcard_<chat>_<message>`), and a command is never one. A draft that cannot be
 fixed on its card (more than ten payments, or too long for one message) is
-still shown without buttons and never stored. **The card shows everything its button saves:** when the entries do not
+still shown without buttons and never stored (and when even that card would
+be over Telegram's limit, a short "Xabar juda uzun" is sent instead). **The card shows everything its button saves:** when the entries do not
 all fit whole in one Telegram message the draft is refused ("Xabar juda uzun")
 rather than offered; only the words that were heard may be shortened on a
 card, and no card is ever cut as finished text, which could end inside a tag
@@ -347,11 +353,24 @@ if needed", because the lookup and a void of the request id are one step
 under the lock (`voiceSettleExpired_`), so a confirmation still on its way is
 refused when it reaches the ledger. A lookup that fails says neither: the
 card keeps its buttons and asks for another press in a minute, never for a
-resend. "Bekor qilish" voids the request id the
-same way, so a confirmation let through before the cancel cannot write after
-the card says "Bekor qilindi". A voice message whose "heard once" mark cannot
-be read or taken is not processed: nothing paid is started, and the owner is
-asked to send it again. A line a later state adds above the
+resend. "Bekor qilish" first asks the ledger too (a confirmation let through
+beside a refused one can have written while the draft still read "pending":
+then the card shows it saved), and otherwise voids the request id the same
+way, so a confirmation let through before the cancel cannot write after the
+card says "Bekor qilindi". A draft that a correction or a picked object
+replaces is voided as it is replaced (`voiceSwapDraft_`), once the ledger
+holds none of its rows, so the old entries and the corrected ones can never
+both be saved; a confirmation let through beside the claim-holder says nothing
+on the card when it is refused, the holder's outcome being the card's; a press
+after a save whose answer was lost shows "Avvalgi urinishda saqlangan" and
+does not promise the group report. A reply to a card whose draft is gone, and
+a tap on a pick button whose draft is gone, change nothing and do not say to
+send the note again (the card may have been replaced by one that was saved).
+A voice message whose "heard once" mark cannot be read or taken is not
+processed: nothing paid is started, and the owner is told the message could
+not be checked, that an earlier card for it may exist, and to look at that
+card and Tarix before sending it again. (A manual resend is a new message;
+Telegram's own redelivery of the same update is heard once.) A line a later state adds above the
 entries ("Saqlanmadi: …") is held to 300 characters as sent, escaping
 included, so a card with a button never shows a shortened comment. Once the Claude API key is
 configured, a **typed** message of two
@@ -879,8 +898,9 @@ A cache write is deferred to go out beside the next I/O, **except that the
 lease is never released before the cache writes made under it are stored**
 (`releasesLease` in `executor.js`): a claim made under the lock must be there
 for the next holder, as it is on Apps Script. A write under the lock that was
-not stored (an HTTP or transport failure) stops the run before the release
-goes out, and the lease is handed back by the function (a Telegram update
+not stored (an HTTP or transport failure), whether it went out with the
+release or earlier with a read inside the lock, stops the run before the
+release goes out, and the lease is handed back by the function (a Telegram update
 stopped that way is answered 503, so Telegram delivers it again: nothing
 after the lock was done); a read `app_cache` does not answer, or answers with
 anything but a list, throws, as CacheService does when its service fails.
@@ -1260,9 +1280,10 @@ composes the message from data it already stored.
     and never when two fit) or one of the two expense buckets **named as
     such** (an expense with no object is one the reader could not attribute,
     and is a problem — never booked to the general money by default), the
-    amount a positive number, the period canonical (no month said is the
-    current month; a month said in any other form, such as "noyabr", is a
-    problem and is not replaced by today's) and within twelve months of the
+    amount a positive number, the period canonical (the reader is told to
+    answer the current month when none was said, so an empty period, like a
+    month said in any other form such as "noyabr", is a problem and is not
+    replaced by today's) and within twelve months of the
     current one (`VOICE_MAX_PERIOD_DISTANCE`: further than that is far
     likelier a misheard year than a payment, and a wrong year is the one
     mistake a glance at the card does not catch), and the entry must pass

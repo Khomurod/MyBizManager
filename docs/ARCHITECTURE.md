@@ -142,9 +142,10 @@ scripts, in order, sharing one global scope:
 `13-bulk.js` because "Tahrirlash" hands a draft to the bulk grid, and it wraps
 `switchTab` once more.
 
-`13-bulk.js` is last on purpose: it wraps `switchTab` and `callBackend`, both
-of which `12-app.js` defines or replaces, so loading it earlier would wrap a
-function that is about to be thrown away.
+`13-bulk.js` comes after `12-app.js` on purpose: it wraps `switchTab` and
+`callBackend`, both of which `12-app.js` defines or replaces, so loading it
+earlier would wrap a function that is about to be thrown away. `14-voice.js`
+loads after both.
 
 `tests/static-analysis.test.js` parses every linked script and fails if any
 page defines the same function twice, so a shadowed definition cannot come
@@ -1118,10 +1119,14 @@ travels beside the next real call, with one exception: a call that gives the
 lease back (`mbm_unlock`, or an `mbm_apply` carrying the `unlock` op —
 `releasesLease`) waits until the cache writes before it are stored, so what
 was written under the lock is visible to the next holder. `performDeferred`
-hands back an answer per write; if one before a release was not stored (a
-failed status, a transport error, a sender that threw), the run stops there,
-before the release and before anything after the lock, so no code goes on
-from a claim the next holder cannot see. The error is marked
+hands back an answer per write; if one made while the lease is held was not
+stored (a failed status, a transport error, a sender that threw), the run
+stops there, before the release and before anything after the lock, so no
+code goes on from a claim the next holder cannot see. That holds whether the
+write went out with the release or earlier with another call inside the lock
+(a read): the lease is known to be held from the tape (`leasesLeftHeld`). The
+test harness hands the executor its answers the same way, so a refused write
+is seen there too. The error is marked
 `lostUnderLock`, and `index.ts` answers such a Telegram update with 503 so
 Telegram delivers it again (anything else is answered as a refusal, as any
 executor failure is). The redelivery is heard only if the lost write was the
@@ -1166,7 +1171,9 @@ message.
 A fault of the runtime itself (a divergence, too many replays) is answered
 as a refusal (`200`, `status: "error"`, message starting `Edge:`), never a
 5xx: part of the request may have been done here, so the browser must not
-repeat it on Apps Script. Telegram always gets `OK`.
+repeat it on Apps Script. Telegram gets `OK`, with one exception: a run
+stopped because a cache write made under the script lock was not stored
+(`lostUnderLock`) is answered `503`, so Telegram delivers the update again.
 
 ### The browser's side
 
