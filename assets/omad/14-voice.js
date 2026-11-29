@@ -436,6 +436,13 @@ function voiceEntryCard(entry) {
         (entry.problem
             ? `<p class="voice-entry-problem mt-2 flex items-center gap-1.5 text-sm font-semibold text-red-700">${uiIcon('triangle-alert', 'ui-icon-sm')}${escapeHTML(entry.problem)}</p>`
             : '') +
+        // What the ledger already says: read before the press, never a block.
+        (entry.debtText
+            ? `<p class="voice-entry-debt mt-2 flex items-start gap-1.5 text-sm text-slate-600">${uiIcon('receipt', 'ui-icon-sm')}<span>${escapeHTML(entry.debtText)}</span></p>`
+            : '') +
+        (entry.lookalikeText
+            ? `<p class="voice-entry-lookalike mt-2 flex items-start gap-1.5 text-sm font-semibold text-amber-700">${uiIcon('rotate-ccw', 'ui-icon-sm')}<span>${escapeHTML(entry.lookalikeText)}</span></p>`
+            : '') +
         '</div>';
 }
 

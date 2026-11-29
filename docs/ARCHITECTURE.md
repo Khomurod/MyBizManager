@@ -358,7 +358,7 @@ Café actions additionally accept the café roles described in the permissions s
 | `preview_` / `apply_` / `verify_` / `cutover_` / `rollback_omad_migration` | **yes** | The migration sequence, above |
 | `create_transaction_batch` / `create_transaction` / `correct_transaction` / `cancel_transaction` / `list_transactions` / `get_transaction` / `get_transaction_history` | **yes** | Append-only V2 ledger actions. New multi-line web entries use the batch action; edits deliberately keep the single-row correction/cancel path |
 | `create_transaction_bulk` | **yes** | Many business actions in one submission. Routed through `isLedgerAction_` like the batch action, so it inherits the same role list |
-| `voice_parse_entry` | **yes** | `{ text }` or `{ audio: { mime, data } }` (base64) → `{ transcript, entries, note, canConfirm }`. **Writes nothing**; the page saves a confirmed draft with `create_transaction_bulk`. Rate limited (`voice`, 20/min) |
+| `voice_parse_entry` | **yes** | `{ text }` or `{ audio: { mime, data } }` (base64) → `{ transcript, entries, note, canConfirm }`; an entry may carry `debt` / `debtText` and `lookalike` / `lookalikeText` (what the ledger already says; `voiceWebDraft_` leaves out what the bot's drafts are rebuilt from). **Writes nothing**; the page saves a confirmed draft with `create_transaction_bulk`. Rate limited (`voice`, 20/min) |
 | `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The Claude key must look like `sk-ant-…`; the Gemini key only has to be 8–512 visible ASCII characters (what a header can carry) — Google issues several shapes, and "Tekshirish" is the judge. The test reads each provider's model description, which costs nothing |
 | `check_voice_save` | **yes** | `{ requestId: "wv_…" }` → `{ saved }`: whether the ledger holds rows of that web submission, read under the script lock. Asked by the dialog after a save whose answer was lost. Not rate limited (it spends nothing outside) |
 | `get_tasks` (**POST only**) / `save_task` / `cancel_task` / `pause_routine` / `resume_routine` / `skip_occurrence` / `complete_occurrence` / `reopen_occurrence` | **yes** | The task board — reads included; see [TASKS.md](TASKS.md) |
@@ -1296,6 +1296,32 @@ the reserve; only a `blocked` card, which never had a button, may shorten
 comments as well.
 Either way the text is shortened before it is escaped and assembled — finished
 HTML is never sliced.
+
+**Fixing a card.** `buildVoiceDraft_` ends in `finishVoiceDraft_`, which every
+change on a card goes through too: normalisation, the overflow rule,
+`annotateVoiceEntries_` (one `listActiveTransactions_` pass: `debt` from
+`calculateTenantBalance_` over `tenantPaidTotals_`, the payment valued with
+`buildRateSnapshot_` as the save will freeze it and earlier payments of the
+same note counted; `lookalike` from `voiceLookalike_`; a failure leaves the
+entries bare) and `voiceObjectOffer_` (for the first entry whose object is
+unresolved, `fix: "object"`: current tenants, and for an expense the bucket
+its method names first, at most 30). A stored draft (`voiceStoredDraft_`)
+keeps what it is rebuilt from: `raw` (the reader's entries), `modelNote`,
+`corrections` and `fixes`, and `canConfirm`; a draft with a problem is stored
+too and drawn as `fixable`, with `voiceDraftKeyboard_` (picks and "Bekor
+qilish", no "Tasdiqlash"); `voiceClaimDraft_` ignores a confirm on it. A pick
+(`handleVoicePick_`) sets that entry's raw object to the chosen name, adds
+"N-yozuvning obyekti: …" to `corrections`, re-finishes and redraws in place. A
+reply to a card (`isVoiceCorrection_`, checked in `handleOmadTelegramUpdate_`
+before voice messages and `/yangi`; the card is found by `vcard_<chat>_<message>`)
+goes to `handleVoiceCorrection_`: claimed once like any message, refused on a
+saved, saving or five-times-corrected draft, rate limited, heard if spoken,
+then `voiceParseWithClaude_(transcript, context, corrections)` — the prompt
+carries each correction in a `<correction>` element and the instructions say
+a correction overrides the note where they disagree and the full corrected
+list is answered. Both end in `voiceSwapDraft_`: under the lock, the old draft
+is replaced only if it is still byte for byte what was read when the work
+began, under a new draft id; otherwise the change is dropped and said so.
 
 **The web side.** The dialog records with `MediaRecorder` (WebM/Opus in
 Chromium and Firefox, MP4/AAC in Safari, 32 kbit/s, 120 s at most), or takes

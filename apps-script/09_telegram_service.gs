@@ -261,6 +261,14 @@ function handleOmadTelegramUpdate_(update, doc, configSheet) {
     return okHtmlOutput_();
   }
 
+  // A reply to a voice-entry card corrects that card (28_voice_entry.gs),
+  // spoken or typed -- even while a /yangi step waits: the reply says which
+  // conversation it belongs to.
+  if (isVoiceCorrection_(message, chatId, cache)) {
+    handleVoiceCorrection_(message, chatId, fromId, doc, cache);
+    return okHtmlOutput_();
+  }
+
   // A voice message is a dictated transaction (28_voice_entry.gs). It ends in
   // a confirmation card, never in a row, and leaves a /yangi session alone.
   if (isVoiceTelegramMessage_(message)) {

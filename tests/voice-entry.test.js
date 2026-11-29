@@ -571,14 +571,22 @@ test('several payments in one note are one card and one submission', () => {
 
 // --------------------------------------------- a model's answer is a suggestion
 
+/** The card's confirm button, if it has one. */
+const confirmOf = card => buttons(card).find(b => b.callback_data.indexOf('bot_ov_ok:') === 0);
+const cancelOf = card => buttons(card).find(b => b.callback_data.indexOf('bot_ov_no:') === 0);
+const picksOf = card => buttons(card).filter(b => b.callback_data.indexOf('bot_ov_t:') === 0);
+
 test('a tenant that is not on the list cannot be confirmed', () => {
   const gas = boot({ script: { claude: claudeAnswer([rentEntry({ object: 'Bobur Market' })]) } });
   const card = dictate(gas);
 
-  assert.ok(card.text.includes("Saqlab bo'lmaydi"));
+  assert.ok(card.text.includes('Tuzatish kerak'));
+  assert.ok(card.text.includes('hali hech narsa saqlanmadi'));
   assert.ok(card.text.includes('Bobur Market'), 'the owner sees what was understood');
-  assert.strictEqual(buttons(card).length, 0);
-  assert.strictEqual(draftKeys(gas).length, 0, 'there is nothing a button could save');
+  assert.strictEqual(confirmOf(card), undefined, 'no button saves it as it stands');
+  assert.ok(cancelOf(card));
+  assert.deepStrictEqual(picksOf(card).map(b => b.text), ['Apteka', 'Alisher Salon'], 'the tenants are offered instead');
+  assert.strictEqual(JSON.parse(gas.__cache[draftKeys(gas)[0]]).canConfirm, false);
   assert.strictEqual(transactions(gas).length, 0);
 });
 
@@ -588,15 +596,22 @@ test('an amount the reader could not make out is a problem, not a zero entry', (
     const card = dictate(gas);
     assert.ok(card.text.includes('Summa aniqlanmadi'), `amount ${amount}`);
     assert.ok(card.text.includes('Summa aniq eshitilmadi.'), 'the note is shown');
-    assert.strictEqual(buttons(card).length, 0);
+    assert.strictEqual(confirmOf(card), undefined);
+    assert.strictEqual(picksOf(card).length, 0, 'an amount is not picked from a list: it is corrected');
+    assert.ok(card.text.includes('javob qilib'), 'the card says how it is corrected');
   }
 });
 
 test('one bad entry blocks the whole card: a note is saved whole or not at all', () => {
   const gas = boot({ script: { claude: claudeAnswer([rentEntry(), rentEntry({ object: '' })]) } });
   const card = dictate(gas);
-  assert.strictEqual(buttons(card).length, 0);
-  assert.strictEqual(draftKeys(gas).length, 0);
+  assert.strictEqual(confirmOf(card), undefined);
+  // A forged or stale confirm for it is not a way round the missing button.
+  const [key] = draftKeys(gas);
+  const draftId = key.split('_').pop();
+  press(gas, 'bot_ov_ok:' + draftId, OWNER_ID, plain(card.text));
+  assert.strictEqual(transactions(gas).length, 0);
+  assert.strictEqual(JSON.parse(gas.__cache[key]).state, 'pending');
 });
 
 test('fields outside what the ledger knows are brought back inside it', () => {
@@ -640,16 +655,18 @@ test('an expense the reader could not attribute is not booked to the general mon
   });
   const card = dictate(gas);
   assert.ok(card.text.includes('Chiqim kimga tegishli ekani aniqlanmadi'));
-  assert.ok(!card.text.includes('Umumiy Bankdan'));
-  assert.strictEqual(buttons(card).length, 0);
-  assert.strictEqual(draftKeys(gas).length, 0);
+  assert.ok(!card.text.includes('Umumiy Bankdan'), 'the bucket is not guessed into the entry');
+  assert.strictEqual(confirmOf(card), undefined);
+  // It is offered, beside the tenants, for the owner to choose.
+  assert.deepStrictEqual(picksOf(card).map(b => b.text), ['💼 Umumiy Bankdan', 'Apteka', 'Alisher Salon']);
 });
 
 test('an income into an expense bucket is refused', () => {
   const gas = boot({ script: { claude: claudeAnswer([rentEntry({ object: 'Umumiy Naqd Puldan' })]) } });
   const card = dictate(gas);
-  assert.strictEqual(buttons(card).length, 0);
+  assert.strictEqual(confirmOf(card), undefined);
   assert.ok(card.text.includes('ijarachi aniqlanmadi'));
+  assert.ok(!picksOf(card).some(b => b.text.includes('Umumiy')), 'an income is offered tenants only');
 });
 
 test('a note with no transaction in it says so and stores nothing', () => {
@@ -1148,4 +1165,293 @@ test('"Tekshirish" asks each service about its key and model, and spends nothing
   assert.deepStrictEqual(calls.map(c => c.params.method), ['get', 'get']);
   assert.ok(calls[0].url.endsWith('/v1/models/claude-sonnet-5-5'));
   assert.ok(calls[1].url.endsWith('/v1beta/models/gemini-3.8-flash'));
+});
+
+// ------------------------------------------------ fixing a card on the card
+
+/** Telegram's answers with a new message id for every message sent, as Telegram gives. */
+function countingTelegram() {
+  let next = 700;
+  return { sendMessage: () => json({ ok: true, result: { message_id: ++next } }) };
+}
+
+/** A reply to the message `cardId`, typed or (with `voice`) spoken. */
+function replyUpdate(cardId, text, voice) {
+  updateSeq += 1;
+  const message = {
+    message_id: 1000 + updateSeq, chat: { id: OWNER_ID, type: 'private' }, from: { id: OWNER_ID },
+    reply_to_message: { message_id: cardId, from: { id: 42, is_bot: true } }
+  };
+  if (voice) message.voice = { file_id: 'voice-file-id', duration: 3, mime_type: 'audio/ogg', file_size: 9 };
+  else message.text = text;
+  return { message };
+}
+
+const pressOn = (gas, data, messageId, shown = '') => gas.doPost(postEvent({
+  callback_query: {
+    id: 'cb2', from: { id: OWNER_ID }, data,
+    message: { message_id: messageId, chat: { id: OWNER_ID, type: 'private' }, text: shown }
+  }
+}));
+
+test('a tenant the reader could not tell is picked with a button, and only then can be confirmed', () => {
+  const gas = boot({ script: { claude: claudeAnswer([rentEntry({ object: 'Alisher aka' })]) } });
+  const card = dictate(gas);
+  const [, salon] = picksOf(card);
+  assert.strictEqual(salon.text, 'Alisher Salon');
+  assert.ok(salon.callback_data.length <= 64);
+  const oldKey = draftKeys(gas)[0];
+
+  press(gas, salon.callback_data, OWNER_ID, plain(card.text));
+
+  const picked = lastEdit(gas);
+  assert.ok(picked.text.includes('Tasdiqlang'), picked.text);
+  assert.ok(picked.text.includes('Alisher Salon'));
+  assert.ok(!picked.text.includes('Bunday ijarachi'));
+  assert.ok(confirmOf(picked));
+  assert.strictEqual(picksOf(picked).length, 0);
+  assert.ok(!gas.__cache[oldKey], 'the draft the old buttons named is gone');
+  assert.strictEqual(draftKeys(gas).length, 1);
+  assert.deepStrictEqual(JSON.parse(gas.__cache[draftKeys(gas)[0]]).corrections, ['1-yozuvning obyekti: Alisher Salon'],
+    'the choice is kept for a later correction');
+
+  // The old card's buttons reach nothing any more.
+  press(gas, salon.callback_data, OWNER_ID, plain(card.text));
+  press(gas, confirmOf(picked).callback_data, OWNER_ID, plain(picked.text));
+  const rows = transactions(gas);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].Tenant, 'Alisher Salon');
+  assert.strictEqual(rows[0].Request_ID.indexOf('tgv_' + OWNER_ID + '_' + draftKeys(gas)[0].split('_').pop()), 0);
+});
+
+test('an expense whose owner was not told can be booked to the general money with a button', () => {
+  const gas = boot({
+    script: {
+      claude: claudeAnswer([
+        { type: 'Expense', object: '', amount: 200000, currency: 'UZS', method: 'Bank', period: PERIOD, comment: 'remont' }
+      ])
+    }
+  });
+  const card = dictate(gas);
+  press(gas, picksOf(card)[0].callback_data, OWNER_ID, plain(card.text));
+  const picked = lastEdit(gas);
+  press(gas, confirmOf(picked).callback_data, OWNER_ID, plain(picked.text));
+  const rows = transactions(gas);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].Tenant, 'Umumiy Bankdan');
+  assert.strictEqual(rows[0].Type, 'Expense');
+});
+
+test('a typed reply to a card corrects it: the reader hears the note and the correction, and a new card replaces it', () => {
+  const asked = [];
+  const gas = boot({
+    script: {
+      telegram: countingTelegram(),
+      claude: (url, params) => {
+        const prompt = JSON.parse(params.payload).messages[0].content;
+        asked.push(prompt);
+        return claudeAnswer([rentEntry(prompt.includes('<correction>') ? { amount: 600 } : {})]);
+      }
+    }
+  });
+  const card = dictate(gas);
+  const cardId = callsTo(gas, '/editMessageText').map(bodyOf).pop().message_id;
+  const [oldConfirm] = buttons(card);
+
+  gas.doPost(postEvent(replyUpdate(cardId, "yo'q, 600 dollar")));
+
+  assert.strictEqual(asked.length, 2);
+  assert.ok(asked[1].includes('Alisherdan besh yuz dollar ijara oldim'), 'the note itself is read again');
+  assert.ok(asked[1].includes("<correction>yo'q, 600 dollar</correction>"));
+  assert.strictEqual(callsTo(gas, 'generativelanguage.googleapis.com').length, 1, 'a typed correction is not heard');
+
+  const shown = edits(gas);
+  const fresh = shown.find(e => e.text.includes('600 USD'));
+  assert.ok(fresh && fresh.message_id !== cardId, 'the corrected card is a new message, under the reply');
+  assert.ok(confirmOf(fresh));
+  const old = shown.filter(e => e.message_id === cardId).pop();
+  assert.ok(old.text.includes('Tuzatildi'));
+  assert.strictEqual(buttons(old).length, 0);
+
+  // The old card's confirm reaches nothing; the new one saves the corrected amount once.
+  press(gas, oldConfirm.callback_data, OWNER_ID, plain(card.text));
+  assert.strictEqual(transactions(gas).length, 0);
+  pressOn(gas, confirmOf(fresh).callback_data, fresh.message_id, plain(fresh.text));
+  const rows = transactions(gas);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(Number(rows[0].Amount), 600);
+});
+
+test('a spoken reply to a card is heard, then read with the note', () => {
+  let heardCount = 0;
+  const asked = [];
+  const gas = boot({
+    script: {
+      telegram: countingTelegram(),
+      gemini: () => geminiAnswer(++heardCount === 1 ? 'Alisherdan besh yuz dollar ijara oldim' : 'bankdan, naqd emas'),
+      claude: (url, params) => {
+        const prompt = JSON.parse(params.payload).messages[0].content;
+        asked.push(prompt);
+        return claudeAnswer([rentEntry(prompt.includes('<correction>') ? { method: 'Bank' } : {})]);
+      }
+    }
+  });
+  dictate(gas);
+  const cardId = edits(gas).pop().message_id;
+  gas.doPost(postEvent(replyUpdate(cardId, '', true)));
+
+  assert.strictEqual(heardCount, 2);
+  assert.ok(asked[1].includes('<correction>bankdan, naqd emas</correction>'));
+  assert.ok(edits(gas).some(e => e.text.includes('500 USD</b> · Bank')));
+});
+
+test('a correction that arrives after the card was confirmed is not applied', () => {
+  let gas = null;
+  gas = boot({
+    script: {
+      telegram: countingTelegram(),
+      claude: (url, params) => {
+        const prompt = JSON.parse(params.payload).messages[0].content;
+        if (prompt.includes('<correction>')) {
+          // The owner pressed "Tasdiqlash" while the reader was working.
+          const [key] = draftKeys(gas);
+          gas.__cache[key] = JSON.stringify(Object.assign(JSON.parse(gas.__cache[key]), { state: 'saved' }));
+          return claudeAnswer([rentEntry({ amount: 600 })]);
+        }
+        return claudeAnswer([rentEntry()]);
+      }
+    }
+  });
+  dictate(gas);
+  const cardId = edits(gas).pop().message_id;
+  gas.doPost(postEvent(replyUpdate(cardId, '600 dollar')));
+
+  const last = edits(gas).pop();
+  assert.ok(last.text.includes("qo'llanmadi"), last.text);
+  assert.ok(!edits(gas).some(e => e.text.includes('600 USD')));
+  assert.ok(!edits(gas).some(e => e.text.includes('Tuzatildi')));
+  assert.strictEqual(draftKeys(gas).length, 1, 'no second draft was made');
+});
+
+test('a correction is refused on a saved card, and after too many corrections', () => {
+  const gas = boot({ script: { telegram: countingTelegram() } });
+  const card = dictate(gas);
+  const cardId = edits(gas).pop().message_id;
+
+  setDraft(gas, { fixes: 5 });
+  gas.doPost(postEvent(replyUpdate(cardId, '600 dollar')));
+  assert.ok(sends(gas).pop().text.includes('boshidan'));
+  assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 1);
+
+  setDraft(gas, { fixes: 0 });
+  pressOn(gas, confirmOf(card).callback_data, cardId, plain(card.text));
+  gas.doPost(postEvent(replyUpdate(cardId, '600 dollar')));
+  assert.ok(sends(gas).pop().text.includes('allaqachon saqlangan'));
+  assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 1, 'nothing was paid for');
+  assert.strictEqual(transactions(gas).length, 1);
+});
+
+test('a reply to a message that is not a card is an ordinary message', () => {
+  const gas = boot({ script: { telegram: countingTelegram() } });
+  gas.doPost(postEvent(replyUpdate(4242, 'Alisherdan besh yuz dollar ijara oldim')));
+  const card = edits(gas).pop();
+  assert.ok(card.text.includes('Tasdiqlang'), 'it was read as a new note');
+  assert.ok(!sends(gas).some(m => m.text.includes('Tuzatish qabul qilindi')));
+  // And a command is never a correction.
+  const cardId = card.message_id;
+  gas.doPost(postEvent(replyUpdate(cardId, '/yangi')));
+  assert.ok(sends(gas).pop().text.includes('operatsiya turini'));
+});
+
+// ------------------------------------------------- what the ledger already says
+
+/** Writes rows straight through the bulk path, as another screen would have. */
+function seed(gas, entries, requestId = 'seed_' + Math.random().toString(36).slice(2, 8)) {
+  const saved = post(gas, {
+    action: 'create_transaction_bulk', requestId, source: 'Web', createdBy: 'tester', deferReports: true,
+    entries: entries.map(e => Object.assign({ kind: 'ordinary', period: PERIOD, currency: 'UZS', method: 'Naqd', comment: '' }, e))
+  });
+  assert.strictEqual(saved.status, 'success', JSON.stringify(saved));
+}
+
+test('a tenant\'s payment shows the month\'s debt before and after it', () => {
+  const gas = boot({
+    script: {
+      claude: claudeAnswer([
+        rentEntry({ object: 'Apteka', amount: 500000, currency: 'UZS' }),
+        rentEntry({ object: 'Apteka', amount: 100000, currency: 'UZS' })
+      ])
+    }
+  });
+  seed(gas, [{ type: 'Income', tenant: 'Apteka', amount: 400000 }]);
+  const draft = gas.buildVoiceDraft_(gas.appDoc_(), { text: 'Aptekadan besh yuz ming, keyin yana yuz ming oldim' });
+
+  assert.deepStrictEqual(Array.from(draft.entries, e => e.debt && [e.debt.expected, e.debt.before, e.debt.after]),
+    [[1000000, 600000, 100000], [1000000, 100000, 0]], 'the second payment counts the first');
+  assert.ok(draft.entries[0].debtText.includes("600 000 so'm"));
+  assert.ok(draft.entries[0].debtText.includes("100 000 so'm qoladi"));
+  assert.ok(draft.entries[1].debtText.includes('qarz yopiladi'));
+  assert.strictEqual(draft.canConfirm, true, 'information, not a problem');
+
+  const card = dictate(gas);
+  assert.ok(card.text.includes('📊'));
+  press(gas, confirmOf(card).callback_data);
+  assert.ok(!lastEdit(gas).text.includes('📊'), 'a saved card does not show a debt that is no longer true');
+});
+
+test('a dollar payment is valued as the ledger will freeze it, and an overpayment is said', () => {
+  const gas = boot();
+  seed(gas, [{ type: 'Income', tenant: 'Alisher Salon', amount: 200, currency: 'USD' }]);
+  const draft = gas.buildVoiceDraft_(gas.appDoc_(), { text: 'Alisherdan besh yuz dollar ijara oldim' });
+  const [entry] = draft.entries;
+  // 500 USD rent at 12 500 is 6 250 000; 200 USD paid is 2 500 000; this 500 USD is 6 250 000.
+  assert.deepStrictEqual([entry.debt.expected, entry.debt.before, entry.debt.after], [6250000, 3750000, -2500000]);
+  assert.ok(entry.debtText.includes("2 500 000 so'm ortiqcha"));
+});
+
+test('a payment that looks like one already in the ledger is pointed out, and can still be confirmed', () => {
+  const gas = boot({ script: { claude: claudeAnswer([rentEntry({ object: 'Apteka', amount: 1000000, currency: 'UZS' })]) } });
+  seed(gas, [{ type: 'Income', tenant: 'Apteka', amount: 1000000 }]);
+  const card = dictate(gas);
+
+  assert.ok(card.text.includes('🔁'));
+  assert.ok(card.text.includes("Shunga o'xshash yozuv bor"));
+  assert.ok(card.text.includes('1 000 000 UZS'));
+  assert.ok(confirmOf(card), 'a warning, not a block');
+});
+
+test('an expense counts as a look-alike only when it is recent; a different amount never does', () => {
+  const expense = { type: 'Expense', object: 'Umumiy Naqd Puldan', amount: 50000, currency: 'UZS', method: 'Naqd', period: PERIOD, comment: 'tozalash' };
+  const gas = boot({ script: { claude: claudeAnswer([expense, Object.assign({}, expense, { amount: 60000 })]) } });
+  seed(gas, [{ type: 'Expense', tenant: 'Umumiy Naqd Puldan', amount: 50000 }]);
+
+  let draft = gas.buildVoiceDraft_(gas.appDoc_(), { text: 'tozalashga ellik ming berdim' });
+  assert.ok(draft.entries[0].lookalike);
+  assert.strictEqual(draft.entries[1].lookalike, undefined);
+  assert.strictEqual(draft.entries[0].debt, undefined, 'an expense has no debt');
+
+  // The same expense ten days ago is an ordinary repeat, not a mistake.
+  const read = gas.listActiveTransactions_;
+  const tenDaysAgo = new Date(Date.now() - 10 * 86400000).toISOString();
+  gas.listActiveTransactions_ = (doc, filters) => Array.from(read(doc, filters), row => Object.assign({}, row, { createdAt: tenDaysAgo }));
+  draft = gas.buildVoiceDraft_(gas.appDoc_(), { text: 'tozalashga ellik ming berdim' });
+  assert.strictEqual(draft.entries[0].lookalike, undefined);
+});
+
+test('the web gets the debt and the look-alike, and nothing the draft is rebuilt from', () => {
+  const gas = boot({ script: { claude: claudeAnswer([rentEntry({ object: 'Apteka', amount: 1000000, currency: 'UZS' })]) } });
+  seed(gas, [{ type: 'Income', tenant: 'Apteka', amount: 1000000 }]);
+  const result = post(gas, { action: 'voice_parse_entry', text: 'Aptekadan bir million oldim' });
+  assert.deepStrictEqual(Object.keys(result).sort(), ['canConfirm', 'entries', 'note', 'status', 'transcript']);
+  assert.ok(result.entries[0].debtText.includes('qarz'));
+  assert.ok(result.entries[0].lookalikeText.includes("Shunga o'xshash"));
+});
+
+test('a ledger that cannot be read leaves the card without its notes, not without the card', () => {
+  const gas = boot();
+  gas.listActiveTransactions_ = () => { throw new Error('ledger unavailable'); };
+  const card = dictate(gas);
+  assert.ok(card.text.includes('Tasdiqlang'));
+  assert.ok(!card.text.includes('📊'));
+  assert.ok(confirmOf(card));
 });

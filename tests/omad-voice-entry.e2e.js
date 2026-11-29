@@ -495,6 +495,30 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
     }
   });
 
+  test('the card shows the month\'s debt and a look-alike already in the ledger, and still saves', async () => {
+    const backend = bootBackend();
+    const seeded = readJsonOutput(backend.doPost(postEvent({
+      adminKey: ADMIN_KEY, action: 'create_transaction_bulk', requestId: 'seed_e2e_1', source: 'Web', createdBy: 'tester',
+      deferReports: true,
+      entries: [{ kind: 'ordinary', type: 'Income', tenant: 'Alisher Salon', period: PERIOD, amount: 500, currency: 'USD', method: 'Naqd', comment: '' }]
+    })));
+    assert.strictEqual(seeded.status, 'success');
+    const { page, context, pageErrors } = await openAdmin({ backend });
+    try {
+      await dictateText(page, 'Alisherdan besh yuz dollar ijara oldim');
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+      assert.match(await page.textContent('.voice-entry-debt'), /qarz yo'q/);
+      assert.match(await page.textContent('.voice-entry-lookalike'), /Shunga o'xshash yozuv bor/);
+      assert.strictEqual(await page.isDisabled('#voiceConfirmBtn'), false, 'information, not a block');
+      await page.click('#voiceConfirmBtn');
+      await page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+      assert.strictEqual(storedRows(backend).length, 2);
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('the keyboard is taken into the dialog, kept in it, and given back', async () => {
     const { page, context, pageErrors } = await openAdmin();
     const focused = () => page.evaluate(() => document.activeElement && (document.activeElement.id || document.activeElement.className));

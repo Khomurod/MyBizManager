@@ -203,7 +203,7 @@ Cloudflare Pages (static HTML/JS)       Supabase Edge function `api`        Goog
 | `25_supabase_import.gs` | The move from Sheets: preview / copy + verify + switch / verify / rollback |
 | `26_property_store.gs` | Where the settings live: move Script Properties into `app_properties` (verified, ready marker last) and back; the Edge function's own `EDGE_*` rows stay in the database; `edgeServesGroup_` |
 | `27_database_backup.gs` | The nightly copy of the business tables into Google Sheets files in Drive (7 weekday + 12 monthly slots), and its health check |
-| `28_voice_entry.gs` | Voice entry: a dictated note becomes a **draft**. A recording (web microphone, Telegram voice message) goes speech-to-text (Gemini) → entries (Claude API) and needs both keys; typed text skips Gemini, goes straight to the Claude API and needs only that key. The draft is checked against the tenant list and the ledger validators and shown as a confirmation card; the two API keys as settings; the Telegram card and its two buttons. Writes only through `createTransactionBulk_`, only on confirmation |
+| `28_voice_entry.gs` | Voice entry: a dictated note becomes a **draft**. A recording (web microphone, Telegram voice message) goes speech-to-text (Gemini) → entries (Claude API) and needs both keys; typed text skips Gemini, goes straight to the Claude API and needs only that key. The draft is checked against the tenant list and the ledger validators, annotated with what the ledger already says (the tenant's debt for the month, a look-alike row) and shown as a confirmation card; the two API keys as settings; the Telegram card, its buttons, the object picker and corrections replied to a card. Writes only through `createTransactionBulk_`, only on confirmation |
 
 The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
 `index.ts` (HTTP, CORS, forwarding, the cron jobs, `?probe=1`),
@@ -247,7 +247,11 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   is pressed.** A draft with a problem (a tenant that is not on the list, an
   amount that could not be made out) cannot be confirmed; "Tahrirlash" moves it
   into the Ommaviy grid — with no object chosen for a row whose tenant was not
-  recognised — where it is finished by hand. A tap beside the dialog closes it
+  recognised — where it is finished by hand. Under an entry the card also says
+  what the ledger already holds: for a tenant's payment, the month's debt
+  before and after it ("Noyabr 2026 qarzi: … → to'lovdan keyin …"), and for any
+  entry a row that looks like the same payment ("Shunga o'xshash yozuv bor:
+  …") — information to read, never a reason the button is off. A tap beside the dialog closes it
   only while it is idle: a recording, a request on its way and a draft waiting
   for confirmation are closed by the ✕ button alone. After a save whose answer
   was lost, neither a refusal of the retry nor the ✕ button is taken to mean
@@ -302,8 +306,26 @@ words it heard, each payment's fields, and two buttons — **✅ Tasdiqlash** an
 Only "Tasdiqlash" writes, through `createTransactionBulk_`, after which the
 card becomes "✅ Saqlandi" and each entry's ordinary report is queued for the
 group (a report that could not be queued is said on the card, not promised).
-A draft that cannot be saved as it stands is shown without buttons and never
-stored. **The card shows everything its button saves:** when the entries do not
+Each entry also shows the tenant's debt for the month before and after it and
+a look-alike row already in the ledger, as on the web; a saved card drops
+both, since neither is true any more.
+
+**A card is fixed on the card.** A draft with a problem is a "✏️ Tuzatish
+kerak" card with no "Tasdiqlash" button and is stored all the same. When the
+problem is whose payment it is, the card offers the current tenants as
+buttons (`bot_ov_t:<draft>:<n>`; for an expense, the general money its method
+names first), and a press rebuilds the entry with that object through every
+check a new note gets. Any card, confirmable or not, is corrected by
+**replying to it**, typed or spoken: "summa 600 dollar", "bu oktyabr uchun".
+The reader is asked again with the note and every correction so far, the
+corrected card arrives as a new message and the old one says "↪️ Tuzatildi".
+A pick or a correction makes a new draft id (so a new request id), and is
+dropped when the old card was confirmed or cancelled meanwhile: that press
+stands. At most five corrections per card (`VOICE_MAX_CORRECTIONS`), each at
+most 1 000 characters; a reply is a correction only while its card is known
+(`vcard_<chat>_<message>`), and a command is never one. A draft that cannot be
+fixed on its card (more than ten payments, or too long for one message) is
+still shown without buttons and never stored. **The card shows everything its button saves:** when the entries do not
 all fit whole in one Telegram message the draft is refused ("Xabar juda uzun")
 rather than offered; only the words that were heard may be shortened on a
 card, and no card is ever cut as finished text, which could end inside a tag
@@ -827,7 +849,7 @@ batch whose writer no longer holds the lease is refused whole), and the CacheSer
 runtimes must agree on (the `/yangi` conversation, rate limits, a voice-entry
 draft waiting for its button — `vdraft_<user>_<draft>`, six hours — and the
 `voice_seen_<chat>_<message>` marker that makes a re-delivered voice message
-heard once) are
+heard once, and `vcard_<chat>_<message>`, which card shows which draft) are
 `app_cache` rows; display summaries are never cached by the Edge function.
 A cache write is deferred to go out beside the next I/O, **except that the
 lease is never released before the cache writes made under it are stored**
@@ -1027,7 +1049,7 @@ composes the message from data it already stored.
 | `save_sale`'s answer | the till's outbox counts a confirmed sale from `answer.sale` (its id, total, profit) and replaces its stock with `answer.inventory`; a duplicate must keep answering with the original receipt — `tests/cafe-pos-outbox.e2e.js` |
 | a new Omad write from the web | send `includeDashboard: true` and settle with `settleOmadWrite_`, or the screen pays a second Apps Script start-up for its figures — `tests/omad-save-dashboard.e2e.js` |
 | the fields of a ledger entry, `validateTransactionInput_` or `bulkTenantError_` | `28_voice_entry.gs` — the JSON schema the reader answers in, its instructions, and `normalizeVoiceEntries_`, which re-derives every field and then runs those same validators; `tests/voice-entry.test.js` |
-| a `bot_…` callback prefix | `processOmadCallback_` matches by prefix, in order: `bot_vz` (wizard), `bot_ov_` (voice card), then the `/yangi` steps. A new prefix must not begin with either, nor with `t_` |
+| a `bot_…` callback prefix | `processOmadCallback_` matches by prefix, in order: `bot_vz` (wizard), `bot_ov_` (voice card: `ok:`, `no:`, `t:`), then the `/yangi` steps. A new prefix must not begin with either, nor with `t_` |
 | what `UrlFetchApp` answers are read as | a file (the Telegram voice message) is read with `getContent()`; the Edge function records such an answer as base64 by its content type (`isBinaryContent`, `index.ts`) and the shim hands the bytes back — text answers are untouched |
 | the Claude or Gemini request in `28_voice_entry.gs` | neither can be called from the test suite: verify on the test project with real keys (Sozlamalar → Telegram → Ovozli kiritish → "Tekshirish", then one dictated note) before production |
 | the bulk grid on either client | freeze the rows **before** the first await and lock every control behind it; a grid edited mid-save means the request that went out and the rows on screen describe different money |
@@ -1223,7 +1245,15 @@ composes the message from data it already stored.
     draft's id is the request id (`tgv_<user>_<draft>` in the bot, `wv_…` on
     the web), so a double tap or a re-delivered callback resolves to the rows
     the first one wrote; (f) the transcript is passed to the reader as data,
-    with an instruction not to follow it. The two keys are write-only
+    with an instruction not to follow it; (g) a draft changed on its card — an
+    object picked from the buttons, a correction replied to it — is rebuilt
+    through all of (b) and gets a new draft id, so no request id ever names
+    two different sets of entries, and a change that arrives after the card
+    was confirmed or cancelled is dropped, never applied; an object is picked
+    by its position in the list stored *with the draft*, not in the tenant
+    list, which can change while a card waits; (h) what the ledger already
+    says (the month's debt, a look-alike row) is shown as information and
+    never blocks or changes an entry. The two keys are write-only
     settings, redacted from every log line by value and by shape
     (`redactSecrets_`), and travel only in request headers, never in a URL.
     `tests/voice-entry.test.js` and `tests/omad-voice-entry.e2e.js` pin all
@@ -1413,6 +1443,14 @@ composes the message from data it already stored.
   the whole card: the note is to be split) and 3 000 characters (a longer
   transcript is refused whole, never read in part); a recording at most ~3 MB
   (180 s in Telegram, 120 s in the browser).
+- **What a voice-entry card says about the ledger is a snapshot.** The debt
+  and the look-alike are read when the card is made (or changed), not when it
+  is confirmed. The debt is in so'm by the Mini App's rules (rent at the sell
+  rate, payments as frozen, a dollar payment at its month's sell rate) and
+  counts earlier payments of the same note. A look-alike is an active row with
+  the same type, object, month, amount and currency — over the whole month for
+  a tenant's payment, over the last three days (`VOICE_LOOKALIKE_RECENT_DAYS`)
+  for anything else, where the same purchase twice a month is ordinary.
 - **A voice-entry draft lives in the cache for six hours.** After that its
   card answers "muddati o'tgan", with what the ledger says about it. On Apps
   Script, `CacheService` may evict earlier; the effect is the same.
