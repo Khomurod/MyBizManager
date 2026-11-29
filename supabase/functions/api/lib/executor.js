@@ -211,7 +211,11 @@
       // What was cached under the script lock is stored before the lock is
       // let go. On Apps Script a cache write is immediate, and code relies on
       // it: a claim written under the lock must be there for the next holder.
-      if (releasesLease(step.pending.key)) await deferredNow;
+      // One that was not stored stops the run here, before the release (and
+      // the writes that travel with it) go out and before anything after the
+      // lock -- a paid call, a save -- is reached; the lease is handed back by
+      // the caller (`leasesLeftHeld`).
+      if (releasesLease(step.pending.key) && await deferredNow) throw new Error(LOST_UNDER_LOCK);
       var answer = options.perform(step.pending.request);
       var settled = await Promise.all([answer, deferredNow]);
       tape.io.push({ key: step.pending.key, response: settled[0] });
@@ -225,7 +229,8 @@
     for (;;) {
       if (tape.runs >= maxRuns) throw new Error('Replay: more than ' + maxRuns + ' runs for one request');
       var step = runOnce(tape, options.makeGlobals, options.invoke);
-      sendDeferredSync(tape, options);
+      var lost = sendDeferredSync(tape, options);
+      if (step.pending && lost && releasesLease(step.pending.key)) throw new Error(LOST_UNDER_LOCK);
       if (!step.pending) {
         step.runs = tape.runs;
         step.ios = tape.io.length;
@@ -242,19 +247,46 @@
       (text.indexOf('/rest/v1/rpc/mbm_apply') !== -1 && text.indexOf('"op":"unlock"') !== -1);
   }
 
+  var LOST_UNDER_LOCK = 'Replay: a cache write made under the script lock was not stored; ' +
+    'the run stops before the lock is given back';
+
+  /**
+   * How many deferred writes were not stored, from what `performDeferred`
+   * gave back: an answer per request (a failed status or a transport error
+   * counts), or nothing at all, which says nothing failed.
+   */
+  function countLost(answers) {
+    if (!Array.isArray(answers)) return 0;
+    var lost = 0;
+    answers.forEach(function (answer) {
+      [].concat(answer).forEach(function (one) {
+        if (!one || one.transportError || !(one.code >= 200 && one.code < 300)) lost++;
+      });
+    });
+    return lost;
+  }
+
+  /**
+   * Sends what was deferred; resolves to how many writes were lost. Outside a
+   * lease release that number is not acted on: a lost cache write there costs
+   * a cache miss, never a wrong answer.
+   */
   function sendDeferred(tape, options) {
     var queued = unsentDeferred(tape);
-    if (!queued.length || !options.performDeferred) return Promise.resolve();
+    if (!queued.length || !options.performDeferred) return Promise.resolve(0);
     queued.forEach(function (entry) { entry.sent = true; });
-    return Promise.resolve(options.performDeferred(queued.map(function (entry) { return entry.request; })))
-      .catch(function () { /* a lost cache write costs a cache miss, never a wrong answer */ });
+    var requests = queued.map(function (entry) { return entry.request; });
+    return Promise.resolve()
+      .then(function () { return options.performDeferred(requests); })
+      .then(countLost, function () { return requests.length; });
   }
 
   function sendDeferredSync(tape, options) {
     var queued = unsentDeferred(tape);
-    if (!queued.length || !options.performDeferred) return;
+    if (!queued.length || !options.performDeferred) return 0;
     queued.forEach(function (entry) { entry.sent = true; });
-    try { options.performDeferred(queued.map(function (entry) { return entry.request; })); } catch (error) {}
+    var requests = queued.map(function (entry) { return entry.request; });
+    try { return countLost(options.performDeferred(requests)); } catch (error) { return requests.length; }
   }
 
   /**

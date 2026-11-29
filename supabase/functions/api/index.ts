@@ -207,9 +207,13 @@ async function runNative(entry: string, event: unknown) {
       invoke: (globals: Any) => createRuntime(globals)[entry](event),
       perform,
       // One after another, as Apps Script sent them: a put and a remove of the
-      // same cache key must not land in the other order.
+      // same cache key must not land in the other order. The answers go back
+      // so the executor can tell a write that was not stored (it stops the
+      // run when that write was made under the lock).
       performDeferred: async (requests: Work[]) => {
-        for (const request of requests) await perform(request);
+        const answers: (Answer | Answer[])[] = [];
+        for (const request of requests) answers.push(await perform(request));
+        return answers;
       }
     });
   } finally {

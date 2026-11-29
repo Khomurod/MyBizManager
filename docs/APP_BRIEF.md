@@ -256,8 +256,10 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   for confirmation are closed by the ✕ button alone. After a save whose answer
   was lost, neither a refusal of the retry nor the ✕ button is taken to mean
   "not saved": the page asks the ledger (`check_voice_save`) first, and says
-  "allaqachon saqlangan" when the rows are there. The same flow exists in
-  the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
+  "allaqachon saqlangan" when the rows are there. "Not there" is final: the
+  server voids that request id as it answers, so the lost attempt is refused
+  if it arrives later, and the next press is a submission of its own. The
+  same flow exists in the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
   🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
   card: the two API keys, the two model names, "Tekshirish"), 🗄️ Tizim (backups,
@@ -338,11 +340,16 @@ the confirmation that made it: a second press let through beside it, if
 refused, leaves it standing. A refusal is not trusted to mean "not saved" when
 an earlier attempt may have written: the ledger is asked, and rows already
 there turn the card into "Saqlandi" ("Avvalgi urinishda saqlangan"). A card
-whose draft has left the cache is never told "nothing was saved": the ledger
-is asked (`voiceDraftWasSaved_` looks for the draft's request id), rows there
-make it "already saved, do not send again", and no rows make it "not in the
-ledger — look in Tarix before sending it again", because a confirmation still
-writing is not in the ledger yet either. A line a later state adds above the
+whose draft has left the cache asks the ledger (`voiceDraftWasSaved_` looks
+for the draft's request id): rows there make it "already saved, do not send
+again"; no rows make it "nothing was saved and nothing will be — send it again
+if needed", because the lookup and a void of the request id are one step
+under the lock (`voiceSettleExpired_`), so a confirmation still on its way is
+refused when it reaches the ledger. "Bekor qilish" voids the request id the
+same way, so a confirmation let through before the cancel cannot write after
+the card says "Bekor qilindi". A voice message whose "heard once" mark cannot
+be read or taken is not processed: nothing paid is started, and the owner is
+asked to send it again. A line a later state adds above the
 entries ("Saqlanmadi: …") is held to 300 characters as sent, escaping
 included, so a card with a button never shows a shortened comment. Once the Claude API key is
 configured, a **typed** message of two
@@ -580,6 +587,12 @@ business actions recorded in one submission:
   shape: a retry with a changed list is refused as `bulk_retry_conflict` rather
   than silently expanding or shrinking a financial submission. A partial prior
   attempt resumes only the entries that are missing.
+- A voice entry's request id (`tgv_…`, `wv_…`) can be **voided**
+  (`voidBulkRequest_`: a `bulk_void_<id>` cache mark for six hours, set under
+  the script lock only while none of its rows exist). `createTransactionBulk_`
+  looks for the mark inside its own lock and refuses a voided id as
+  `bulk_request_void`. It is what keeps "nothing was saved" true after the
+  owner has read it; other request ids are never looked up.
 - At most **50 entries** (so at most 100 rows) in one submission.
 - Both clients freeze the grid **before the first await** and lock every control
   behind it, so what was submitted is what was on screen when the button was
@@ -849,12 +862,17 @@ batch whose writer no longer holds the lease is refused whole), and the CacheSer
 runtimes must agree on (the `/yangi` conversation, rate limits, a voice-entry
 draft waiting for its button — `vdraft_<user>_<draft>`, six hours — and the
 `voice_seen_<chat>_<message>` marker that makes a re-delivered voice message
-heard once, and `vcard_<chat>_<message>`, which card shows which draft) are
+heard once, `vcard_<chat>_<message>`, which card shows which draft, and the
+`bulk_void_<request id>` mark of a submission that must never write) are
 `app_cache` rows; display summaries are never cached by the Edge function.
 A cache write is deferred to go out beside the next I/O, **except that the
 lease is never released before the cache writes made under it are stored**
 (`releasesLease` in `executor.js`): a claim made under the lock must be there
-for the next holder, as it is on Apps Script.
+for the next holder, as it is on Apps Script. A write under the lock that was
+not stored (an HTTP or transport failure) stops the run before the release
+goes out, and the lease is handed back by the function; a read `app_cache`
+does not answer throws, as CacheService does when its service fails. Either
+way the code never acts on a claim it could not see or keep.
 
 ## 8. Integrations
 
@@ -1244,7 +1262,10 @@ composes the message from data it already stored.
     function, rate freeze, group ids and reports as Ommaviy kiritish; (e) the
     draft's id is the request id (`tgv_<user>_<draft>` in the bot, `wv_…` on
     the web), so a double tap or a re-delivered callback resolves to the rows
-    the first one wrote; (f) the transcript is passed to the reader as data,
+    the first one wrote, and "nothing was saved" (a cancel, an expired card, a
+    web check that finds no rows) is only said together with a void of that
+    request id under the script lock, so a confirmation still on its way can
+    never make it false; (f) the transcript is passed to the reader as data,
     with an instruction not to follow it; (g) a draft changed on its card — an
     object picked from the buttons, a correction replied to it — is rebuilt
     through all of (b) and gets a new draft id, so no request id ever names
@@ -1453,13 +1474,16 @@ composes the message from data it already stored.
   for anything else, where the same purchase twice a month is ordinary.
 - **A voice-entry draft lives in the cache for six hours.** After that its
   card answers "muddati o'tgan", with what the ledger says about it. On Apps
-  Script, `CacheService` may evict earlier; the effect is the same.
+  Script, `CacheService` may evict earlier; the effect is the same. The void
+  mark that keeps a cancelled or expired card unsaved is a cache entry too:
+  one evicted early would let a confirmation that arrives after that write.
+  Such a confirmation is seconds behind the answer; the mark is kept six hours.
 - **The two runtimes do not share a cache.** Apps Script's `CacheService` and
   the Edge function's `app_cache` are separate, so a voice message Telegram
   re-delivers at the moment the `telegram` group is switched between them can
-  be heard by both, and a card made by one is "expired" on the other (the
-  ledger lookup still answers it). The switch is a one-off; nothing else is
-  affected.
+  be heard by both, a card made by one is "expired" on the other (the
+  ledger lookup still answers it), and a void made on one is not seen by the
+  other. The switch is a one-off; nothing else is affected.
 - **The recording, the transcript and the tenant names leave the system.**
   The audio goes to Google together with the list of tenant names (so they are
   spelt the app's way; always `store: false`, including on the retry), the

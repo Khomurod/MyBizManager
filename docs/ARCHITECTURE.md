@@ -360,7 +360,7 @@ Café actions additionally accept the café roles described in the permissions s
 | `create_transaction_bulk` | **yes** | Many business actions in one submission. Routed through `isLedgerAction_` like the batch action, so it inherits the same role list |
 | `voice_parse_entry` | **yes** | `{ text }` or `{ audio: { mime, data } }` (base64) → `{ transcript, entries, note, canConfirm }`; an entry may carry `debt` / `debtText` and `lookalike` / `lookalikeText` (what the ledger already says; `voiceWebDraft_` leaves out what the bot's drafts are rebuilt from). **Writes nothing**; the page saves a confirmed draft with `create_transaction_bulk`. Rate limited (`voice`, 20/min) |
 | `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The Claude key must look like `sk-ant-…`; the Gemini key only has to be 8–512 visible ASCII characters (what a header can carry) — Google issues several shapes, and "Tekshirish" is the judge. The test reads each provider's model description, which costs nothing |
-| `check_voice_save` | **yes** | `{ requestId: "wv_…" }` → `{ saved }`: whether the ledger holds rows of that web submission, read under the script lock. Asked by the dialog after a save whose answer was lost. Not rate limited (it spends nothing outside) |
+| `check_voice_save` | **yes** | `{ requestId: "wv_…" }` → `{ saved }`: whether the ledger holds rows of that web submission, read under the script lock. `saved: false` is final: the id is voided in the same step (`voidBulkRequest_`), so the lost request is refused if it arrives later. Asked by the dialog after a save whose answer was lost. Not rate limited (it spends nothing outside) |
 | `get_tasks` (**POST only**) / `save_task` / `cancel_task` / `pause_routine` / `resume_routine` / `skip_occurrence` / `complete_occurrence` / `reopen_occurrence` | **yes** | The task board — reads included; see [TASKS.md](TASKS.md) |
 | `mini_home` / `mini_omad` / `mini_cafe` / `mini_tasks` | initData | Mini App reads — server-computed summaries |
 | `mini_save_transaction` / `mini_tenant_paid` / `mini_bulk_entry` / `mini_task_action` | initData | Mini App writes, through the shared implementations. Attribution fields come from the verified identity, never from the request |
@@ -1117,12 +1117,19 @@ are performed after the answer is built. A deferred cache write otherwise
 travels beside the next real call, with one exception: a call that gives the
 lease back (`mbm_unlock`, or an `mbm_apply` carrying the `unlock` op —
 `releasesLease`) waits until the cache writes before it are stored, so what
-was written under the lock is visible to the next holder. A lease a failed run
-still held is released (`leasesLeftHeld` → `mbm_unlock`).
+was written under the lock is visible to the next holder. `performDeferred`
+hands back an answer per write; if one before a release was not stored (a
+failed status, a transport error, a sender that threw), the run stops there,
+before the release and before anything after the lock, so no code goes on
+from a claim the next holder cannot see. A lost write anywhere else costs a
+cache miss and is not acted on. A lease a failed run still held is released
+(`leasesLeftHeld` → `mbm_unlock`).
 
 `lib/gas-shims.js` provides the services: `UrlFetchApp` (`fetch`, `fetchAll`
 in parallel, `muteHttpExceptions`, Apps Script's exception texts),
-`CacheService` over `app_cache` (display summaries always miss),
+`CacheService` over `app_cache` (display summaries always miss; a read the
+database does not answer throws, as Apps Script's does when its service fails,
+and a missing or expired row is a miss),
 `PropertiesService` (only the four store keys, fixed; every other setting
 the backend reads from `app_properties` itself), a `LockService` that is
 always free (the lock that matters is the `app_lease` row the backend takes),
@@ -1252,7 +1259,9 @@ bot: voice → getFile → bytes ┘   1. voiceTranscribe_         └─ bot: c
 after the private-chat check and the authorization gate, which the handler
 repeats — to `handleVoiceTelegramMessage_`. It marks the message seen
 (`voice_seen_<chat>_<message>`, read and written under the script lock so
-overlapping deliveries cannot both claim it), refuses a recording over 180 s / ~3 MB before
+overlapping deliveries cannot both claim it; a mark that cannot be read or
+written stops the message before anything paid and asks the owner to send it
+again), refuses a recording over 180 s / ~3 MB before
 downloading it, charges the `voice` rate limit, sends a placeholder, builds the
 draft and edits the placeholder into the card. A confirmable draft is stored as
 `vdraft_<fromId>_<draftId>` (`{ state, transcript, note, entries }`, entries
@@ -1274,16 +1283,21 @@ confirm is the same submission). Before a refusal is shown, the ledger is
 asked: the bulk validates entries before it looks for its own rows, so a retry
 can be refused over rows an earlier attempt wrote, and those make the card
 "Saqlandi" (`saved_earlier`, no report queued: whether the first attempt
-queued one is unknown). Cancel removes a `pending` draft only: during `saving` it answers
+queued one is unknown). Cancel removes a `pending` draft only, and voids its
+request id in the same step (`voidBulkRequest_`, 14b_ledger_bulk.gs): a
+second confirm let through earlier and still on its way is refused inside the
+bulk's lock (`bulk_request_void`) and leaves the "Bekor qilindi" card alone.
+During `saving` cancel answers
 "hozir saqlanmoqda" and touches nothing, and a saved draft cannot be cancelled
 from the card (that is a cancellation in Tarix, with its own record). A
 `saving` claim older than `VOICE_SAVING_STALE_MS` (7 min, longer than either
 runtime lets an execution live) belonged to a confirmation that died, and
 `voiceDraftWasSaved_` — a scan of the ledger's `Request_ID` column for the
 draft's base — says whether it wrote. The same lookup answers a press on a
-card whose draft is gone; its "no" is said as "not in the ledger, look in
-Tarix", never as "nothing was saved", since a confirmation still writing is
-not in the ledger yet. A press on a card whose text already begins "✅"
+card whose draft is gone (`voiceSettleExpired_`): it and a void of the
+request id are one step under the lock, so its "no" can be said as "nothing
+was saved, and nothing will be": a confirmation still on its way is refused
+when it reaches the ledger. A press on a card whose text already begins "✅"
 sends nothing — Telegram refuses an edit that changes nothing, and
 `telegramFetch_` records every refusal for the health page.
 
@@ -1336,7 +1350,9 @@ A save whose answer never arrived marks the draft `uncertain`: "Tahrirlash" and
 dictation would each submit the rows under a new id. A success settles it. A
 refusal does not by itself — the retry can be refused over rows the lost
 attempt wrote — so the page asks `check_voice_save`: saved closes the dialog
-as "allaqachon saqlangan", not there clears `uncertain`, no answer keeps it.
+as "allaqachon saqlangan", not there clears `uncertain` and gives the draft a
+new request id (the server voided the old one as it answered, so the lost
+attempt cannot write if it arrives later), no answer keeps it.
 The close button asks the same question before it forgets the draft's request
 id; when nobody can answer, the first press says so (look in Tarix) and only
 a second press closes. The dialog takes the focus when it opens, keeps

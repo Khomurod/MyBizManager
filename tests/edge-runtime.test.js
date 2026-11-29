@@ -141,6 +141,56 @@ test('a cache write before any other I/O still goes out beside it, not before it
   assert.deepStrictEqual(log, ['start:read', 'stored:summary'], 'only a release waits for the cache');
 });
 
+test('a cache write made under the lock that was not stored stops the run before the lock is given back', async () => {
+  // A claim the next holder cannot see is no claim: what comes after the lock
+  // (a paid call, a save) must not run on it. The caller hands the lease back.
+  const lock = 'POST https://db.example/rest/v1/rpc/mbm_lock\n{"p_owner":"x_1"}';
+  const backend = log => ({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => {
+      G.io(lock, { name: 'lock' });
+      G.defer('POST app_cache', { name: 'claim' });
+      G.io('POST https://db.example/rest/v1/rpc/mbm_unlock\n{"p_owner":"x_1"}', { name: 'release' });
+      G.io('POST https://api.example/paid', { name: 'paid' });
+      return 'done';
+    },
+    perform: request => {
+      log.push(request.name);
+      return request.name === 'lock' ? { code: 200, text: '{"acquired":true}' } : { code: 200, text: '{}' };
+    }
+  });
+  for (const [label, performDeferred] of [
+    ['an HTTP failure', () => Promise.resolve([{ code: 500, text: 'boom' }])],
+    ['a transport failure', () => Promise.resolve([{ transportError: 'Exception: timeout' }])],
+    ['a sender that threw', () => Promise.reject(new Error('socket hang up'))]
+  ]) {
+    const log = [];
+    const tape = executor.createTape();
+    await assert.rejects(executor.run(Object.assign(backend(log), { tape, performDeferred })), /not stored/, label);
+    assert.deepStrictEqual(log, ['lock'], label + ': neither the release nor what follows went out');
+    assert.deepStrictEqual(executor.leasesLeftHeld(tape), ['x_1'], label + ': the lease is left for the caller to hand back');
+  }
+
+  const log = [];
+  assert.throws(() => executor.runSync(Object.assign(backend(log), { performDeferred: () => [{ code: 503 }] })), /not stored/);
+  assert.deepStrictEqual(log, ['lock'], 'the synchronous loop stops there too');
+
+  const stored = [];
+  const out = await executor.run(Object.assign(backend(stored), { performDeferred: () => Promise.resolve([{ code: 201 }]) }));
+  assert.strictEqual(out.result, 'done');
+  assert.deepStrictEqual(stored, ['lock', 'release', 'paid'], 'a stored write lets the run go on');
+});
+
+test('a cache write lost outside the lock costs a miss, not the request', async () => {
+  const out = await executor.run({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => { G.defer('POST app_cache', { name: 'summary' }); return G.io('GET rows', { name: 'read' }); },
+    perform: () => 'rows',
+    performDeferred: () => Promise.resolve([{ code: 500 }])
+  });
+  assert.strictEqual(out.result, 'rows');
+});
+
 test('a run that asks for something else than the first run did is refused, not guessed', () => {
   let flip = false;
   assert.throws(() => executor.runSync({
@@ -297,6 +347,28 @@ test('the cache lives in app_cache: reads ask the database, writes go with the n
   assert.strictEqual(run(cache => cache.get('yangi_42')).result, null, 'and not once it has expired');
   run(cache => cache.remove('yangi_42'));
   assert.strictEqual(db.rows.app_cache.length, 0);
+});
+
+test('a cache read the database does not answer throws, as CacheService does; a missing row is a miss', () => {
+  const env = { supabaseUrl: 'https://db.example', supabaseKey: 'sb_secret_x' };
+  const read = answer => executor.runSync({
+    makeGlobals: ctx => ({ cache: shims.createDatabaseCache(ctx.io, ctx.defer, env, () => Date.UTC(2026, 10, 29)) }),
+    invoke: G => G.cache.get('voice_seen_1_2'),
+    perform: () => answer
+  });
+  for (const [label, answer] of [
+    ['an HTTP failure', { code: 500, text: 'boom' }],
+    ['a refusal', { code: 401, text: '{}' }],
+    ['a transport failure', { transportError: 'Exception: DNS error' }],
+    ['an unreadable answer', { code: 200, text: '<html>' }]
+  ]) {
+    const out = read(answer);
+    assert.ok(out.error && /CacheService/.test(out.error.message), label);
+    assert.ok(!/sb_secret_x/.test(out.error.message), label + ': no key in the message');
+  }
+  assert.strictEqual(read({ code: 200, text: '[]' }).result, null);
+  assert.strictEqual(read({ code: 200, text: '[{"value":"1","expires_at":"2026-11-28T00:00:00Z"}]' }).result, null, 'expired');
+  assert.strictEqual(read({ code: 200, text: '[{"value":"1","expires_at":"2999-01-01T00:00:00Z"}]' }).result, '1');
 });
 
 // ------------------------------------------------------------------ the runtime wrapper

@@ -291,6 +291,11 @@
   /**
    * CacheService over app_cache. Reads stop the run; writes are deferred, and
    * an overlay makes this run see its own writes.
+   *
+   * A read the database did not answer throws, as Apps Script's CacheService
+   * does when its service fails: a claim the code cannot see is not "no
+   * claim". (A missing or expired row is a miss, as there.) A write that was
+   * not stored is the executor's to catch: see `releasesLease`.
    */
   function createDatabaseCache(io, defer, env, now) {
     var overlay = {};
@@ -307,10 +312,12 @@
           method: 'get', headers: headers, body: null, muteHttpExceptions: true
         };
         var answer = io(requestKey(request), { kind: 'fetch', request: request });
-        if (!answer || answer.transportError || answer.code !== 200) return null;
+        var failure = 'Exception: Service error: CacheService (app_cache ';
+        if (!answer || answer.transportError) throw new Error(failure + 'unreachable)');
+        if (answer.code !== 200) throw new Error(failure + 'answered ' + answer.code + ')');
         var rows;
-        try { rows = JSON.parse(answer.text || '[]'); } catch (error) { return null; }
-        if (!rows || !rows.length) return null;
+        try { rows = JSON.parse(answer.text || '[]'); } catch (error) { throw new Error(failure + 'answer unreadable)'); }
+        if (!Array.isArray(rows) || !rows.length) return null;
         if (new NativeDate(rows[0].expires_at).getTime() <= now()) return null;
         return rows[0].value;
       },

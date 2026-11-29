@@ -34,6 +34,44 @@ var BULK_KIND_ORDINARY = "ordinary";
 var BULK_KIND_TENANT_PAID = "tenant_paid";
 
 /**
+ * A submission can be declared void: from then on it never writes, whenever
+ * it arrives. The voice entry (28_voice_entry.gs) voids a request id when it
+ * tells the owner "nothing was saved" -- a cancelled card, an expired one, a
+ * web save the ledger does not hold -- so a confirmation still on its way
+ * cannot make that answer false after it was given. Only request ids with one
+ * of these prefixes are looked up, so an ordinary bulk pays nothing for it.
+ */
+var BULK_VOIDABLE_PREFIXES = ["tgv_", "wv_"];
+var BULK_VOID_KEY_PREFIX = "bulk_void_";
+/** As long as a voice draft lives: nothing names its request id after that. */
+var BULK_VOID_SECONDS = 21600;
+var BULK_VOID_CODE = "bulk_request_void";
+
+function isVoidableBulkRequest_(requestBase) {
+  var value = String(requestBase || "");
+  for (var i = 0; i < BULK_VOIDABLE_PREFIXES.length; i++) {
+    if (value.indexOf(BULK_VOIDABLE_PREFIXES[i]) === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Voids a submission. The caller holds the script lock and has just found
+ * none of its rows in the ledger, so the answer it gives and this mark are one
+ * step: a write waiting for the lock finds the mark when it gets it.
+ */
+function voidBulkRequest_(requestBase) {
+  if (!isVoidableBulkRequest_(requestBase)) throw new Error("Bu so'rovni bekor qilib bo'lmaydi: " + requestBase);
+  CacheService.getScriptCache().put(BULK_VOID_KEY_PREFIX + requestBase, "1", BULK_VOID_SECONDS);
+}
+
+/** Read under the lock that guards the write. A cache that cannot be read throws: not knowing is not "not void". */
+function bulkRequestVoided_(requestBase) {
+  if (!isVoidableBulkRequest_(requestBase)) return false;
+  return !!CacheService.getScriptCache().get(BULK_VOID_KEY_PREFIX + requestBase);
+}
+
+/**
  * The idempotency key for one entry of one submission.
  *
  * Counted, like the batch's: the key carries the number of entries the client
@@ -375,6 +413,13 @@ function createTransactionBulk_(doc, input) {
         status: "success", duplicate: true, resumed: false,
         groupIds: groupIds, entries: transactionsByEntry
       };
+    }
+
+    // Someone was told this submission saved nothing, under this same lock.
+    // (A void is only ever set while none of its rows exist, so the answer
+    // above, for rows already in, is never in its way.)
+    if (bulkRequestVoided_(requestBase)) {
+      return { status: "error", code: BULK_VOID_CODE, message: "Bu yuborish bekor qilingan: yozuv saqlanmadi." };
     }
 
     var stamp = String(new Date().getTime());

@@ -93,9 +93,16 @@ function closeVoiceEntry() {
     voiceOpener = null;
 }
 
+/** Short, because the server derives longer ids from it. */
+function newVoiceRequestId() {
+    return `wv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 /**
  * What the ledger says of a submission whose answer was lost: 'saved',
- * 'absent' (it is not there now) or 'unknown' (the question got no answer).
+ * 'absent' or 'unknown' (the question got no answer). 'absent' is final: the
+ * server voided the request id as it answered, so the lost attempt cannot
+ * arrive later and write. Anything sent after it needs a new id.
  */
 async function voiceSaveOutcome(draft) {
     try {
@@ -412,8 +419,8 @@ async function requestVoiceDraft(payload, workingText) {
         note: String(answer.note || ''),
         canConfirm: answer.canConfirm === true && entries.every(entry => !entry.problem),
         // Made once per draft: every press of the confirm button is the same
-        // submission. Short, because the server derives longer ids from it.
-        requestId: `wv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+        // submission -- until the server says that submission is void.
+        requestId: newVoiceRequestId()
     };
     renderVoiceDraft();
 }
@@ -525,11 +532,16 @@ async function confirmVoiceDraft() {
             // attempt whose answer was lost: the entries are checked before
             // the ledger is searched for them, so a retry can be refused over
             // rows that are already in. Only the ledger settles that.
-            const outcome = draft.uncertain ? await voiceSaveOutcome(draft) : 'absent';
+            const asked = !!draft.uncertain;
+            const outcome = asked ? await voiceSaveOutcome(draft) : 'absent';
             if (outcome === 'saved') {
                 savedEarlier = true;
             } else if (outcome === 'absent') {
                 draft.uncertain = false;
+                // Asking voided the id (see voiceSaveOutcome), so the next
+                // press is a new submission. A plain refusal is not asked
+                // about and keeps its id: the next press retries it.
+                if (asked) draft.requestId = newVoiceRequestId();
                 setVoiceError(refusal);
             } else {
                 setVoiceError(refusal + " Avvalgi urinish saqlangan bo'lishi mumkin — Tarixni tekshiring.");

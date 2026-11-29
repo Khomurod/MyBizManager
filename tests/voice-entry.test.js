@@ -446,19 +446,74 @@ test('a press refused over rows an earlier attempt already wrote says they are s
   assert.strictEqual(JSON.parse(gas.__cache[draftKeys(gas)[0]]).state, 'saved');
 });
 
-test('a card whose draft is gone and whose rows are not in the ledger does not promise "nothing was saved"', () => {
+test('a card whose draft is gone and whose rows are not in the ledger is settled: nothing saved, and it stays so', () => {
   const gas = boot();
   const card = dictate(gas);
-  // The draft is lost while (for all this press can know) a confirmation is still writing.
-  draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
-
-  press(gas, buttons(card)[0].callback_data, OWNER_ID, plain(card.text));
+  const [confirm] = buttons(card);
+  const write = gas.createTransactionBulk_;
+  // This press has claimed the draft and is on its way to the ledger when the
+  // draft is lost and the old card is pressed again.
+  gas.createTransactionBulk_ = (doc, payload) => {
+    draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
+    press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+    return write(doc, payload);
+  };
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  gas.createTransactionBulk_ = write;
 
   const text = lastEdit(gas).text;
-  assert.ok(!text.includes('Hech narsa saqlanmadi'), text);
-  assert.ok(text.includes('Tarix'), 'the owner is sent to look before dictating it again');
+  assert.ok(text.includes('hech narsa saqlanmagan va endi saqlanmaydi'), text);
   assert.strictEqual(buttons(lastEdit(gas)).length, 0);
+  assert.strictEqual(transactions(gas).length, 0, 'the press that was on its way was refused when it got there');
+  assert.ok(!edits(gas).some(edit => edit.text.includes('Saqlanmadi:')), 'and it did not redraw the settled card');
+});
+
+test('a confirmation on its way when the card was cancelled cannot write after "Bekor qilindi"', () => {
+  const gas = boot();
+  const card = dictate(gas);
+  const [confirm, cancel] = buttons(card);
+  // The first press holds the claim; a second is let through beside it.
+  setDraft(gas, { state: 'saving', savingAt: Date.now(), savingBy: 'the-first-press' });
+  const write = gas.createTransactionBulk_;
+  gas.createTransactionBulk_ = (doc, payload) => {
+    // Before the second gets to the ledger, the first is refused and gives
+    // its claim back, and the owner presses "cancel".
+    gas.voiceReleaseClaim_(gas.CacheService.getScriptCache(), draftKeys(gas)[0], 'the-first-press');
+    press(gas, cancel.callback_data, OWNER_ID, plain(card.text));
+    return write(doc, payload);
+  };
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  gas.createTransactionBulk_ = write;
+
+  assert.ok(lastEdit(gas).text.includes('Bekor qilindi'), lastEdit(gas).text);
   assert.strictEqual(transactions(gas).length, 0);
+  assert.strictEqual(draftKeys(gas).length, 0);
+});
+
+test('a voice message whose claim cannot be read is not heard: nothing is paid for, and the owner is told', () => {
+  const gas = boot();
+  const update = voiceUpdate();
+  const real = gas.CacheService.getScriptCache();
+  const failing = {
+    get: key => {
+      if (String(key).indexOf('voice_seen_') === 0) throw new Error('Exception: Service error: CacheService');
+      return real.get(key);
+    },
+    put: (key, value, seconds) => real.put(key, value, seconds),
+    remove: key => real.remove(key)
+  };
+  gas.handleVoiceTelegramMessage_(update.message, OWNER_ID, OWNER_ID, null, failing, { voice: update.message.voice });
+
+  assert.strictEqual(callsTo(gas, '/getFile').length, 0);
+  assert.strictEqual(callsTo(gas, 'generativelanguage.googleapis.com').length, 0);
+  assert.strictEqual(callsTo(gas, 'api.anthropic.com').length, 0);
+  assert.strictEqual(draftKeys(gas).length, 0);
+  assert.ok(sends(gas).pop().text.includes('qabul qila olmadim'));
+
+  // Sent again once the cache answers, it is heard.
+  gas.doPost(postEvent(update));
+  assert.strictEqual(callsTo(gas, 'generativelanguage.googleapis.com').length, 1);
+  assert.strictEqual(draftKeys(gas).length, 1);
 });
 
 test('a refusal on a card filled to the brim keeps every entry whole above the button', () => {
@@ -505,20 +560,30 @@ test('a report that could not be queued is said on the card, not promised', () =
   assert.strictEqual(transactions(gas).length, 1);
 });
 
-test('the web page can ask whether a save whose answer it lost went through', () => {
+test('the web page can ask whether a save whose answer it lost went through, and "no" is final', () => {
   const gas = boot();
   const draft = post(gas, { action: 'voice_parse_entry', text: 'Alisherdan besh yuz dollar ijara oldim' });
-  const requestId = 'wv_1764400000000_abc123';
-  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId }), { status: 'success', saved: false });
+  const save = requestId => post(gas, { action: 'create_transaction_bulk', requestId, source: 'Web', createdBy: 'tester', entries: draft.entries });
 
-  post(gas, { action: 'create_transaction_bulk', requestId, source: 'Web', createdBy: 'tester', entries: draft.entries });
-  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId }), { status: 'success', saved: true });
-  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId: 'wv_1764400000000_other1' }),
-    { status: 'success', saved: false }, 'another submission is not this one');
+  const lost = 'wv_1764400000000_abc123';
+  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId: lost }), { status: 'success', saved: false });
+  // The lost attempt reaches the server after the page was told it is not there: refused.
+  const late = save(lost);
+  assert.strictEqual(late.status, 'error');
+  assert.strictEqual(late.code, 'bulk_request_void');
+  assert.strictEqual(transactions(gas).length, 0);
+
+  const next = 'wv_1764400000001_def456';
+  assert.strictEqual(save(next).status, 'success');
+  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId: next }), { status: 'success', saved: true });
+  assert.strictEqual(save(next).duplicate, true, 'asking about a saved one voids nothing');
+  assert.strictEqual(transactions(gas).length, 1);
 
   for (const bad of ['', 'tgv_1_abc', 'wv_../../x', 'wv_' + 'a'.repeat(80)]) {
     assert.strictEqual(post(gas, { action: 'check_voice_save', requestId: bad }).status, 'error', bad);
   }
+  assert.throws(() => gas.voidBulkRequest_('bulk_1764400000000_x'), /bekor qilib bo'lmaydi/,
+    'only the voice entry\'s ids can be voided');
   assert.strictEqual(callsTo(gas, 'anthropic.com').length, 1, 'asking costs nothing outside');
 });
 

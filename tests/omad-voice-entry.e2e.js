@@ -447,6 +447,48 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
     }
   });
 
+  test('a lost save that reaches the server after the page was told "not there" is refused, and the next press is new', async () => {
+    const backend = bootBackend();
+    const { page, context, submitted, checks, alerts, pageErrors } = await openAdmin({ backend, lose: { count: 1, write: false } });
+    const late = () => readJsonOutput(backend.doPost(postEvent(
+      Object.assign({}, submitted[0], { sessionToken: undefined, adminKey: ADMIN_KEY }))));
+    try {
+      await dictateText(page, 'Alisherdan besh yuz dollar ijara oldim');
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+      await page.click('#voiceConfirmBtn');
+      await page.waitForSelector('#voiceError:not(.hidden)');
+
+      // The retry is refused, and the ledger, asked, does not hold the rows.
+      const config = backend.__spreadsheet.getSheetByName('System_Config');
+      const values = config.getDataRange().getValues();
+      const row = values.findIndex(r => r[0] === 'Omad_Tenants');
+      config.getRange(row + 1, 2).setValue(JSON.stringify([TENANTS[0]]));
+      await page.click('#voiceConfirmBtn');
+      await page.waitForFunction(() => !voiceSaving && !voiceDraft.uncertain);
+      assert.strictEqual(checks.length, 1);
+      assert.doesNotMatch(await page.textContent('#voiceError'), /saqlangan bo'lishi mumkin/);
+      assert.strictEqual(await page.isDisabled('#voiceEditBtn'), false, 'settled: the draft can be changed');
+
+      // The first attempt only now reaches the server: it writes nothing.
+      config.getRange(row + 1, 2).setValue(JSON.stringify(TENANTS));
+      const answer = late();
+      assert.strictEqual(answer.code, 'bulk_request_void');
+      assert.strictEqual(storedRows(backend).length, 0);
+
+      // The next press is a submission of its own, and it is saved once.
+      await page.click('#voiceConfirmBtn');
+      await page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
+      assert.strictEqual(submitted.length, 3);
+      assert.strictEqual(submitted[1].requestId, submitted[0].requestId);
+      assert.notStrictEqual(submitted[2].requestId, submitted[0].requestId);
+      assert.strictEqual(storedRows(backend).length, 1);
+      assert.deepStrictEqual(alerts, ['Yozuv saqlandi.']);
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('closing a draft whose save may have gone through asks the ledger first', async () => {
     // It went through: the close says so instead of forgetting it.
     let opened = await openAdmin({ lose: { count: 1 } });
@@ -472,6 +514,11 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       await opened.page.click('#voiceModal [aria-label="Yopish"]');
       await opened.page.waitForSelector('#voiceModal.hidden', { state: 'attached' });
       assert.deepStrictEqual(opened.alerts, []);
+      assert.strictEqual(storedRows(opened.backend).length, 0);
+      // If the lost attempt arrives now, it is refused: the close was told "not there".
+      const late = readJsonOutput(opened.backend.doPost(postEvent(
+        Object.assign({}, opened.submitted[0], { sessionToken: undefined, adminKey: ADMIN_KEY }))));
+      assert.strictEqual(late.code, 'bulk_request_void');
       assert.strictEqual(storedRows(opened.backend).length, 0);
     } finally {
       await opened.context.close();

@@ -8987,6 +8987,44 @@ var BULK_KIND_ORDINARY = "ordinary";
 var BULK_KIND_TENANT_PAID = "tenant_paid";
 
 /**
+ * A submission can be declared void: from then on it never writes, whenever
+ * it arrives. The voice entry (28_voice_entry.gs) voids a request id when it
+ * tells the owner "nothing was saved" -- a cancelled card, an expired one, a
+ * web save the ledger does not hold -- so a confirmation still on its way
+ * cannot make that answer false after it was given. Only request ids with one
+ * of these prefixes are looked up, so an ordinary bulk pays nothing for it.
+ */
+var BULK_VOIDABLE_PREFIXES = ["tgv_", "wv_"];
+var BULK_VOID_KEY_PREFIX = "bulk_void_";
+/** As long as a voice draft lives: nothing names its request id after that. */
+var BULK_VOID_SECONDS = 21600;
+var BULK_VOID_CODE = "bulk_request_void";
+
+function isVoidableBulkRequest_(requestBase) {
+  var value = String(requestBase || "");
+  for (var i = 0; i < BULK_VOIDABLE_PREFIXES.length; i++) {
+    if (value.indexOf(BULK_VOIDABLE_PREFIXES[i]) === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Voids a submission. The caller holds the script lock and has just found
+ * none of its rows in the ledger, so the answer it gives and this mark are one
+ * step: a write waiting for the lock finds the mark when it gets it.
+ */
+function voidBulkRequest_(requestBase) {
+  if (!isVoidableBulkRequest_(requestBase)) throw new Error("Bu so'rovni bekor qilib bo'lmaydi: " + requestBase);
+  CacheService.getScriptCache().put(BULK_VOID_KEY_PREFIX + requestBase, "1", BULK_VOID_SECONDS);
+}
+
+/** Read under the lock that guards the write. A cache that cannot be read throws: not knowing is not "not void". */
+function bulkRequestVoided_(requestBase) {
+  if (!isVoidableBulkRequest_(requestBase)) return false;
+  return !!CacheService.getScriptCache().get(BULK_VOID_KEY_PREFIX + requestBase);
+}
+
+/**
  * The idempotency key for one entry of one submission.
  *
  * Counted, like the batch's: the key carries the number of entries the client
@@ -9328,6 +9366,13 @@ function createTransactionBulk_(doc, input) {
         status: "success", duplicate: true, resumed: false,
         groupIds: groupIds, entries: transactionsByEntry
       };
+    }
+
+    // Someone was told this submission saved nothing, under this same lock.
+    // (A void is only ever set while none of its rows exist, so the answer
+    // above, for rows already in, is never in its way.)
+    if (bulkRequestVoided_(requestBase)) {
+      return { status: "error", code: BULK_VOID_CODE, message: "Bu yuborish bekor qilingan: yozuv saqlanmadi." };
     }
 
     var stamp = String(new Date().getTime());
@@ -19257,6 +19302,9 @@ var VOICE_AUDIO_TYPES = {
 var VOICE_NOT_CONFIGURED_MESSAGE =
   "Ovozli kiritish hali sozlanmagan. Sozlamalar → Telegram → Ovozli kiritish bo'limida kalitlarni kiriting.";
 
+var VOICE_CLAIM_FAILED_MESSAGE =
+  "⚠️ Xabarni hozir qabul qila olmadim, undan hech narsa saqlanmadi. Bir daqiqadan keyin qayta yuboring.";
+
 // ------------------------------------------------------------------ settings
 
 function voiceSetting_(key) {
@@ -20105,14 +20153,19 @@ function voiceAction_(action, payload, doc) {
  * The page asks this when a save's answer was lost and it cannot simply press
  * again -- the retry was refused, or the dialog is being closed. Read under
  * the script lock, so a write that holds the lock is finished before the
- * answer is given. "No" is the ledger as it is now: a request still on its
- * way to the server is not in it.
+ * answer is given. "No" is final: the request id is voided under the same
+ * lock (`voidBulkRequest_`), so a request still on its way to the server is
+ * refused when it arrives, and the page submits anything after this under a
+ * new id.
  */
 function checkVoiceSave_(doc, payload) {
   var requestBase = String((payload && payload.requestId) || "");
   if (!/^wv_[a-z0-9_]{6,60}$/.test(requestBase)) return { status: "error", message: "requestId noto'g'ri." };
-  if (!isLedgerActive_(doc)) return { status: "success", saved: false };
-  var saved = voiceLocked_(function () { return voiceDraftWasSaved_(doc, requestBase); });
+  var saved = voiceLocked_(function () {
+    if (isLedgerActive_(doc) && voiceDraftWasSaved_(doc, requestBase)) return true;
+    voidBulkRequest_(requestBase);
+    return false;
+  });
   return { status: "success", saved: saved };
 }
 
@@ -20516,14 +20569,25 @@ function handleVoiceTelegramMessage_(message, chatId, fromId, doc, cache, source
  * Telegram delivers an update again when the answer is slow, and this path
  * is slow by nature. One message is heard once: claimed under the lock, so two
  * deliveries that overlap cannot both find it unclaimed and both pay for it.
+ *
+ * A claim that cannot be read or taken (the cache or the lock failed) is not
+ * a free pass: nothing paid is started, and the owner is told to send the
+ * message again. (On the Edge runtime a claim *written* but not stored stops
+ * the whole run before the lock is given back -- `releasesLease` in
+ * executor.js -- so it never gets this far either.)
  */
 function voiceFirstDelivery_(cache, chatId, message) {
   var seenKey = "voice_seen_" + chatId + "_" + message.message_id;
-  return voiceLocked_(function () {
-    if (cache.get(seenKey)) return false;
-    cache.put(seenKey, "1", VOICE_DRAFT_TTL_SECONDS);
-    return true;
-  });
+  try {
+    return voiceLocked_(function () {
+      if (cache.get(seenKey)) return false;
+      cache.put(seenKey, "1", VOICE_DRAFT_TTL_SECONDS);
+      return true;
+    });
+  } catch (claimError) {
+    sendTelegramMessage_(chatId, VOICE_CLAIM_FAILED_MESSAGE);
+    return false;
+  }
 }
 
 /**
@@ -20715,6 +20779,21 @@ function voiceDraftWasSaved_(doc, requestBase) {
 }
 
 /**
+ * Settles a card whose draft is gone: `true`, its rows are in the ledger; or
+ * `false`, they are not and never will be. The lookup and the void are one
+ * step under the lock, so a confirmation that was still on its way when the
+ * draft was lost is refused when it reaches the ledger, and "nothing was
+ * saved" cannot turn false after the owner has read it and sent the note again.
+ */
+function voiceSettleExpired_(doc, requestBase) {
+  return voiceLocked_(function () {
+    if (voiceDraftWasSaved_(doc, requestBase)) return true;
+    voidBulkRequest_(requestBase);
+    return false;
+  });
+}
+
+/**
  * Decides, under the lock, what a press does -- so "confirm" and "cancel"
  * pressed together cannot both act on a pending draft.
  *
@@ -20760,6 +20839,9 @@ function voiceClaimDraft_(doc, cache, key, requestBase, confirm) {
 
     if (!confirm) {
       cache.remove(key);
+      // "Bekor qilindi" stays true: a confirmation let through earlier and
+      // still on its way to the ledger is refused when it gets there.
+      voidBulkRequest_(requestBase);
       return { action: "cancel", draft: draft };
     }
     draft.state = "saving";
@@ -20820,14 +20902,13 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
     // "Nothing was saved" is only said when the ledger agrees. A card whose
     // confirmation went through but could not be redrawn keeps its button,
     // and telling its owner to dictate the note again would book it twice.
+    // And it is only said once it will stay true (`voiceSettleExpired_`).
     var outcome;
     try {
-      outcome = voiceDraftWasSaved_(doc, requestBase)
+      outcome = voiceSettleExpired_(doc, requestBase)
         ? "✅ Bu qoralama allaqachon saqlangan. Yozuvlari Tarixda — qayta yubormang."
-        // "Not in the ledger", not "was not saved": a confirmation still
-        // writing when its draft was lost is not in the ledger yet either.
-        : "⌛ Bu qoralamaning muddati o'tgan va daftarda undan yozuv yo'q. Qayta yuborishdan oldin " +
-          "Tarixga bir qarang: yozuv u yerda bo'lmasa, xabarni qayta yuboring.";
+        : "⌛ Bu qoralamaning muddati o'tgan. Undan hech narsa saqlanmagan va endi saqlanmaydi — " +
+          "kerak bo'lsa, xabarni qayta yuboring.";
     } catch (lookupError) {
       outcome = "⌛ Bu qoralamaning muddati o'tgan. Saqlangan-saqlanmaganini Tarixdan tekshiring, " +
         "keyin kerak bo'lsa qayta yuboring.";
@@ -20874,6 +20955,11 @@ function handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache
   } catch (saveError) {
     result = { status: "error", message: redactSecrets_(saveError).slice(0, 200), uncertain: true };
   }
+
+  // Cancelled, or settled as expired, while this press was on its way: the
+  // press that did that has already said so on the card, and nothing was
+  // written. There is no draft left to put back.
+  if (result.code === BULK_VOID_CODE) return;
 
   // A refusal says nothing of an earlier attempt. The bulk checks the entries
   // before it looks for rows it already wrote, so a press after a save that
