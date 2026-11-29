@@ -526,19 +526,62 @@ test('a card that cannot be settled keeps its buttons and does not say "send it 
   assert.strictEqual(transactions(gas).length, 0);
 });
 
-test('the void record stays small: old voids expire, and only the newest are kept', () => {
+test('the void record stays small without ever dropping a void in force: a full record refuses the next one', () => {
   const gas = boot();
   gas.resetRequestMemos_();
   const doc = gas.appDoc_();
-  const config = () => JSON.parse(gas.getConfig(doc.getSheetByName('System_Config'), 'Voice_Voided_Requests'));
-  for (let i = 0; i < gas.BULK_VOID_MAX + 5; i++) gas.voidBulkRequest_(doc, 'wv_1764400000000_n' + String(i).padStart(4, '0'));
-  const kept = Object.keys(config());
-  assert.strictEqual(kept.length, gas.BULK_VOID_MAX);
-  assert.ok(kept.includes('wv_1764400000000_n' + String(gas.BULK_VOID_MAX + 4).padStart(4, '0')), 'the newest is kept');
-  assert.ok(!kept.includes('wv_1764400000000_n0000'), 'the oldest went first');
-  assert.strictEqual(gas.bulkRequestVoided_(doc, 'wv_1764400000000_n0000'), false);
-  assert.strictEqual(gas.bulkRequestVoided_(doc, kept[0]), true);
+  const sheet = doc.getSheetByName('System_Config');
+  const config = () => JSON.parse(gas.getConfig(sheet, 'Voice_Voided_Requests'));
+  const id = i => 'wv_1764400000000_n' + String(i).padStart(4, '0');
+
+  // Voids that have run out make room: they go when the next one is written.
+  const ranOut = {};
+  for (let i = 0; i < gas.BULK_VOID_MAX; i++) ranOut['wv_1764300000000_old' + String(i).padStart(4, '0')] = Date.now() - 1000;
+  gas.setConfig(sheet, 'Voice_Voided_Requests', JSON.stringify(ranOut));
+  gas.voidBulkRequest_(doc, id(0));
+  assert.deepStrictEqual(Object.keys(config()), [id(0)]);
+
+  for (let i = 1; i < gas.BULK_VOID_MAX; i++) gas.voidBulkRequest_(doc, id(i));
+  // Full of voids still in force: the next is refused, and none is dropped.
+  assert.throws(() => gas.voidBulkRequest_(doc, id(gas.BULK_VOID_MAX)), /to'la/);
+  assert.strictEqual(Object.keys(config()).length, gas.BULK_VOID_MAX);
+  assert.strictEqual(gas.bulkRequestVoided_(doc, id(0)), true, 'the oldest still in force stays');
+  assert.strictEqual(gas.bulkRequestVoided_(doc, id(gas.BULK_VOID_MAX)), false);
+  // One already in the record can be given again: the record does not grow.
+  gas.voidBulkRequest_(doc, id(0));
+  assert.strictEqual(Object.keys(config()).length, gas.BULK_VOID_MAX);
   assert.strictEqual(gas.bulkRequestVoided_(doc, 'seed_1'), false, 'an ordinary bulk is never looked up');
+});
+
+test('a full void record keeps every "nothing was saved" true, and says "not known" instead of a new one', () => {
+  const gas = boot();
+  const draft = post(gas, { action: 'voice_parse_entry', text: 'Alisherdan besh yuz dollar ijara oldim' });
+  const save = requestId => post(gas, { action: 'create_transaction_bulk', requestId, source: 'Web', createdBy: 'tester', entries: draft.entries });
+
+  // The page is told a lost save is not there...
+  const lost = 'wv_1764400000000_lost01';
+  assert.deepStrictEqual(post(gas, { action: 'check_voice_save', requestId: lost }), { status: 'success', saved: false });
+  // ...then the record fills up with other voids in force before the lost save
+  // arrives. (Through the page that takes many hours: its requests are throttled.)
+  gas.resetRequestMemos_();
+  const doc = gas.appDoc_();
+  for (let i = 1; i < gas.BULK_VOID_MAX; i++) gas.voidBulkRequest_(doc, 'wv_1764400000000_fill' + String(i).padStart(4, '0'));
+  const refused = post(gas, { action: 'check_voice_save', requestId: 'wv_1764400000001_more01' });
+  assert.strictEqual(refused.status, 'error', 'no "not saved" that could not be kept true');
+
+  const late = save(lost);
+  assert.strictEqual(late.code, 'bulk_request_void', 'the first "not saved" is still kept');
+  assert.strictEqual(transactions(gas).length, 0);
+
+  // A Telegram card whose draft is gone is not settled either: its buttons stay, and it does not say "send it again".
+  const card = dictate(gas);
+  const [confirm] = buttons(card);
+  draftKeys(gas).forEach(key => { delete gas.__cache[key]; });
+  press(gas, confirm.callback_data, OWNER_ID, plain(card.text));
+  const unsettled = lastEdit(gas);
+  assert.ok(unsettled.text.includes('qayta yubormang'), unsettled.text);
+  assert.strictEqual(buttons(unsettled).length, 2, 'the buttons stay');
+  assert.strictEqual(transactions(gas).length, 0);
 });
 
 test('a confirmation on its way when the card was cancelled cannot write after "Bekor qilindi"', () => {

@@ -51,7 +51,13 @@ var BULK_VOIDABLE_PREFIXES = ["tgv_", "wv_"];
 var BULK_VOID_CONFIG_KEY = "Voice_Voided_Requests";
 /** As long as a voice draft lives: nothing names its request id after that. */
 var BULK_VOID_MS = 6 * 60 * 60 * 1000;
-/** The record stays small whatever is asked of it; the oldest go first. */
+/**
+ * The record stays small whatever is asked of it. A void is only dropped once
+ * it has run out: one still in force may be all that stands between a late
+ * confirmation and a "nothing was saved" already given. So a record full of
+ * voids in force refuses the next one, and whoever asked for it cannot say
+ * "nothing was saved" (it says "not known yet", as when the lock fails).
+ */
 var BULK_VOID_MAX = 200;
 var BULK_VOID_CODE = "bulk_request_void";
 
@@ -83,11 +89,11 @@ function voidBulkRequest_(doc, requestBase) {
   if (!isVoidableBulkRequest_(requestBase)) throw new Error("Bu so'rovni bekor qilib bo'lmaydi: " + requestBase);
   var now = new Date().getTime();
   var voids = bulkVoids_(doc, now);
+  if (!Object.prototype.hasOwnProperty.call(voids, requestBase) && Object.keys(voids).length >= BULK_VOID_MAX) {
+    throw new Error("Bekor qilishlar ro'yxati to'la: bu so'rovni hozir bekor qilib bo'lmadi. Keyinroq qayta urinib ko'ring.");
+  }
   voids[requestBase] = now + BULK_VOID_MS;
-  var keys = Object.keys(voids).sort(function (a, b) { return voids[a] - voids[b]; });
-  var kept = {};
-  keys.slice(Math.max(0, keys.length - BULK_VOID_MAX)).forEach(function (key) { kept[key] = voids[key]; });
-  setConfig(doc.getSheetByName("System_Config"), BULK_VOID_CONFIG_KEY, JSON.stringify(kept));
+  setConfig(doc.getSheetByName("System_Config"), BULK_VOID_CONFIG_KEY, JSON.stringify(voids));
 }
 
 /** Read under the lock that guards the write. */

@@ -592,14 +592,18 @@ business actions recorded in one submission:
 - A voice entry's request id (`tgv_…`, `wv_…`) can be **voided**
   (`voidBulkRequest_`, set under the script lock only while none of its rows
   exist). The voids are one System_Config value, `Voice_Voided_Requests`
-  (`{ request id: until }`, six hours each, at most 200, the oldest dropped
-  first): in the store, not a cache that can evict early, so both runtimes read
+  (`{ request id: until }`, six hours each): in the store, not a cache that
+  can evict early, so both runtimes read
   the same record under the same lock, and on Supabase the void goes out in the
   same fenced `mbm_apply` that releases the lock. `createTransactionBulk_`
   reads it inside its own lock and refuses a voided id as `bulk_request_void`.
   It is what keeps "nothing was saved" true after the owner has read it; other
   request ids are never looked up, and the key is outside the Omad_/Cafe_
-  scopes, so a void invalidates no summary.
+  scopes, so a void invalidates no summary. The record holds at most 200 voids
+  in force, and one is dropped only once it has run out: a full record refuses
+  the next void, and whoever asked for it says "not known yet" (the web check
+  answers an error, a Telegram card keeps its buttons), never "nothing was
+  saved".
 - At most **50 entries** (so at most 100 rows) in one submission.
 - Both clients freeze the grid **before the first await** and lock every control
   behind it, so what was submitted is what was on screen when the button was
@@ -1491,6 +1495,16 @@ composes the message from data it already stored.
   be heard by both, and a card made by one is "expired" on the other (the
   ledger lookup still answers it, and the void it then makes is in the store
   both read). The switch is a one-off; nothing else is affected.
+- **On the Edge runtime a Telegram message can go unanswered after a double
+  fault.** The 503 that makes Telegram deliver an update again helps when the
+  database refused a write made under the lock. When the write was stored but
+  its answer was lost (a timeout), or when the lost write came after the
+  message was claimed (the draft of a note, the swap of a correction), the
+  redelivery finds the claim and stops: the owner gets no card, or the old
+  card stays as it was. Nothing is saved and no second card is made; sending
+  the message again is a new message and is heard normally. A claim is not
+  made retakeable, because that would let two deliveries both pay and both
+  make a card.
 - **The recording, the transcript and the tenant names leave the system.**
   The audio goes to Google together with the list of tenant names (so they are
   spelt the app's way; always `store: false`, including on the retry), the

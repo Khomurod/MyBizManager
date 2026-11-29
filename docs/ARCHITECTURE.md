@@ -1124,7 +1124,10 @@ before the release and before anything after the lock, so no code goes on
 from a claim the next holder cannot see. The error is marked
 `lostUnderLock`, and `index.ts` answers such a Telegram update with 503 so
 Telegram delivers it again (anything else is answered as a refusal, as any
-executor failure is). A lost write anywhere else costs a cache miss and is not
+executor failure is). The redelivery is heard only if the lost write was the
+claim and it was really not stored; a stored claim whose answer was lost, or a
+later lost write, leaves a claim the redelivery respects, so that message gets
+no answer (App Brief §12). A lost write anywhere else costs a cache miss and is not
 acted on. A lease a failed run still held is released (`leasesLeftHeld` →
 `mbm_unlock`).
 
