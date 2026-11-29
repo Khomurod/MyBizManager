@@ -270,7 +270,10 @@ function storedSecretValues_() {
     TELEGRAM_PROP_WEBHOOK_SECRET_PREVIOUS,
     OMAD_PROP_ADMIN_KEY,
     // The database key reads and writes every financial row.
-    STORAGE_PROP_SUPABASE_KEY
+    STORAGE_PROP_SUPABASE_KEY,
+    // The two voice-entry keys spend the owner's money at another company.
+    VOICE_PROP_ANTHROPIC_KEY,
+    VOICE_PROP_STT_KEY
   ];
   var values = [];
   for (var i = 0; i < names.length; i++) {
@@ -310,6 +313,11 @@ function redactSecrets_(value) {
     .replace(TELEGRAM_TOKEN_LIKE_PATTERN, "[REDACTED]")
     // ...a Supabase secret key, whichever one is configured.
     .replace(/sb_secret_[A-Za-z0-9_-]+/g, "[REDACTED]")
+    // ...a Claude API key or a Google API key, by their fixed prefixes.
+    .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[REDACTED]")
+    .replace(/AIza[A-Za-z0-9_-]{20,}/g, "[REDACTED]")
+    // ...either one carried in the header an error message quotes back.
+    .replace(/("?x-(?:goog-)?api-key"?\s*[:=]\s*"?)[^",&}\s]+/gi, "$1[REDACTED]")
     // ...wh=<secret> in a URL or query string, however it is quoted.
     .replace(/([?&]wh=)[^&"'\s\\]+/gi, "$1[REDACTED]")
     // ..."secret_token":"<secret>" / secret_token=<secret>

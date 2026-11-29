@@ -203,6 +203,7 @@ Cloudflare Pages (static HTML/JS)       Supabase Edge function `api`        Goog
 | `25_supabase_import.gs` | The move from Sheets: preview / copy + verify + switch / verify / rollback |
 | `26_property_store.gs` | Where the settings live: move Script Properties into `app_properties` (verified, ready marker last) and back; the Edge function's own `EDGE_*` rows stay in the database; `edgeServesGroup_` |
 | `27_database_backup.gs` | The nightly copy of the business tables into Google Sheets files in Drive (7 weekday + 12 monthly slots), and its health check |
+| `28_voice_entry.gs` | Voice entry: a dictated note (web recording, Telegram voice message or typed text) → speech-to-text (Gemini) → entries (Claude API) → a **draft** that is checked against the tenant list and the ledger validators and shown as a confirmation card; the two API keys as settings; the Telegram card and its two buttons. Writes only through `createTransactionBulk_`, only on confirmation |
 
 The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
 `index.ts` (HTTP, CORS, forwarding, the cron jobs, `?probe=1`),
@@ -237,9 +238,21 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   (`get_omad_history`) when the tab is opened, never with the dashboard. A page
   always carries *every* row of each group on it, so an edit and a cancellation
   still see the whole business action.
+- **Ovoz bilan** (the button on Yangi and Ommaviy) — dictate a transaction, or
+  several, in Uzbek, Russian or both mixed: «Alisherdan noyabr uchun besh yuz
+  dollar ijara oldim». The page records with the browser's microphone (or takes
+  typed text), the backend answers with a draft, and the dialog shows it as a
+  card: what was heard, and for each payment its type, object, amount, currency,
+  method, month and comment. **Nothing is saved until "Tasdiqlash va saqlash"
+  is pressed.** A draft with a problem (a tenant that is not on the list, an
+  amount that could not be made out) cannot be confirmed; "Tahrirlash" moves it
+  into the Ommaviy grid — with no object chosen for a row whose tenant was not
+  recognised — where it is finished by hand. The same flow exists in the bot
+  (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
-  🧾 Rejali Chiqim (planned expenses), 📨 Telegram, 🗄️ Tizim (backups, migration,
-  job queue, health, Mini App setup, data repairs).
+  🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
+  card: the two API keys, the two model names, "Tekshirish"), 🗄️ Tizim (backups,
+  migration, job queue, health, Mini App setup, data repairs).
 
 ### Café
 - **POS** sends *which items and how many*; the server prices, costs, checks
@@ -275,6 +288,19 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
 ### Telegram bot (`/yangi`, private chat only)
 Guided entry of an income/expense transaction, or — via the **📋 Vazifa**
 button — creation of a task. Wizard callbacks use the `bot_vz` prefix.
+
+**A voice message is a dictated transaction** (`28_voice_entry.gs`). The bot
+answers "🎙 Ovoz qabul qilindi, aniqlanmoqda…", downloads the file, has it
+transcribed and read, and replaces that message with a confirmation card: the
+words it heard, each payment's fields, and two buttons — **✅ Tasdiqlash** and
+**❌ Bekor qilish** (callbacks `bot_ov_ok:<draft>` / `bot_ov_no:<draft>`).
+Only "Tasdiqlash" writes, through `createTransactionBulk_`, after which the
+card becomes "✅ Saqlandi" and each entry's ordinary report is queued for the
+group. A draft that cannot be saved as it stands is shown without buttons and
+never stored. Once the Claude API key is configured, a **typed** message of two
+or more words (not a command, and only while no `/yangi` step is waiting for an
+answer) takes the same road without the speech step; before that, such text is
+ignored as it always was. Voice entry never touches the `/yangi` session.
 
 ### Telegram Mini App (`/mini`)
 Phone-first, three tabs: 💰 Omad (figures, tenant debt, recent entries, and the
@@ -368,6 +394,12 @@ any of them**:
 | `auth_fail` / `auth_key` | 10/min | a forged token, a wrong admin key, no credential at all |
 | `user_<username>` | 120/min | that signed-in user's own requests |
 
+A fifth bucket is the one exception to "a successful request never touches
+them": **`voice`, 20/min**, charged by every voice-entry parse, settings save
+and key test from the web and by every voice message or typed note in the bot.
+Each of those is a paid call to an outside API, so it is counted *because* it
+succeeds — after the gate, so a stranger cannot spend the allowance.
+
 This is the fix for the café incident. One shared bucket meant a stranger
 guessing keys — or a second tab — could throttle the till, and the 40/min
 hotfix that relieved the till also gave a guesser four times as many attempts.
@@ -391,7 +423,14 @@ Rules that must not be weakened:
   signature. Stripped rather than overwritten, so a new attribution field cannot
   become spoofable just by being forwarded.
 - `/yangi` runs **only in a private chat with the authorized user**. The
-  reporting group never accepts entry.
+  reporting group never accepts entry. A voice message, a typed note and the
+  buttons under a voice-entry card pass the same two checks, and the card's
+  draft is stored under the id of the person who dictated it, so nobody else's
+  press can find it.
+- **The voice actions are `omad_admin` only** (`voice_parse_entry`,
+  `get_voice_settings`, `save_voice_settings`, `test_voice_settings`). The
+  Mini App has none of them: there the phone's own voice message to the bot is
+  the way.
 
 ### Setting a password
 
@@ -725,7 +764,11 @@ during rotation), `TELEGRAM_WEBHOOK_ROTATED_AT`, `TELEGRAM_AUTHORIZED_USER_ID`,
 `TELEGRAM_LAST_ERROR`, `OMAD_STORAGE`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`*,
 `OMAD_STORAGE_IMPORT` (the last move's timestamps and result),
 `DB_BACKUP_FILES` / `DB_BACKUP_STATUS` (the Drive copy's file ids and last
-run) (`*` = secret). They are project state, not code — the deploy never
+run), `ANTHROPIC_API_KEY`* and `VOICE_STT_API_KEY`* (voice entry: the Claude
+API key and the Google Gemini API key — entered in Sozlamalar → Telegram →
+Ovozli kiritish, never read back, shown only as "stored" and their last four
+characters), `VOICE_PARSE_MODEL` / `VOICE_STT_MODEL` (optional model names;
+absent means `claude-sonnet-5-5` and `gemini-3.8-flash`) (`*` = secret). They are project state, not code — the deploy never
 touches them.
 
 **Where the settings live** (`26_property_store.gs`, `03_settings.gs`): in
@@ -747,7 +790,10 @@ marker) and the Edge function's switches — `EDGE_NATIVE_ACTIONS`,
 lock is the `app_lease` row (`mbm_lock` / `mbm_unlock`, released inside the
 same `mbm_apply` as the writes it guarded, which also carries a `fence` op: a
 batch whose writer no longer holds the lease is refused whole), and the CacheService entries both
-runtimes must agree on (the `/yangi` conversation, rate limits) are
+runtimes must agree on (the `/yangi` conversation, rate limits, a voice-entry
+draft waiting for its button — `vdraft_<user>_<draft>`, six hours — and the
+`voice_seen_<chat>_<message>` marker that makes a re-delivered voice message
+heard once) are
 `app_cache` rows; display summaries are never cached by the Edge function.
 
 ## 8. Integrations
@@ -758,6 +804,8 @@ runtimes must agree on (the `/yangi` conversation, rate limits) are
 | **Supabase** (`mybizmanager`, `ksdqoftlxrkpyylbbyoi`, us-east-1, free plan) | the entire database once `OMAD_STORAGE` is `supabase`; reached by the backend over the REST API (PostgREST) only |
 | **Google Apps Script** web app `/exec` | the entire backend; one deployment id, never recreated |
 | **Telegram Bot API** | `/yangi` entry, task cards and reminders, group reports, the Mini App menu button and its `initData` signature |
+| **Claude API** (`api.anthropic.com/v1/messages`, model `claude-sonnet-5-5` unless `VOICE_PARSE_MODEL` names another; the owner's own API key) | voice entry: turns a transcript into entries, answering in a fixed JSON schema. Given no tools — it can suggest, never write. About half a US cent per note |
+| **Google Gemini API** (`generativelanguage.googleapis.com/v1beta/interactions`, model `gemini-3.8-flash` unless `VOICE_STT_MODEL` names another; the owner's own key from Google AI Studio) | voice entry: speech-to-text for Uzbek/Russian mixed speech. The recording is sent with `store: false`. Not needed for typed notes |
 | **Cloudflare Pages** (`mybizmanager.pages.dev`) | serves the static frontend from `main`, no build step; serves `/mini` and `/tasks` as clean paths with no config |
 | **Supabase Edge Functions** (function `api`, same project, pinned to us-east-1 by `?forceFunctionRegion=us-east-1`; test project `mybizmanager-staging`, `uzpfgnjxvmrzwvocuiaf`) | the front door for every request from the pages; answers what `EDGE_NATIVE_ACTIONS` allows and forwards the rest to Apps Script |
 | **pg_cron + pg_net** (in the database, `20261116130000_edge_cron.sql`) | call the Edge function every 5 minutes (the timed jobs) and nightly (the Drive copy) |
@@ -940,6 +988,10 @@ composes the message from data it already stored.
 | `assets/omad/12-app.js`'s `submitViaLedger` | it **overrides** the same-named function in `08-entry.js`; editing only `08-entry.js` changes nothing at runtime |
 | `save_sale`'s answer | the till's outbox counts a confirmed sale from `answer.sale` (its id, total, profit) and replaces its stock with `answer.inventory`; a duplicate must keep answering with the original receipt — `tests/cafe-pos-outbox.e2e.js` |
 | a new Omad write from the web | send `includeDashboard: true` and settle with `settleOmadWrite_`, or the screen pays a second Apps Script start-up for its figures — `tests/omad-save-dashboard.e2e.js` |
+| the fields of a ledger entry, `validateTransactionInput_` or `bulkTenantError_` | `28_voice_entry.gs` — the JSON schema the reader answers in, its instructions, and `normalizeVoiceEntries_`, which re-derives every field and then runs those same validators; `tests/voice-entry.test.js` |
+| a `bot_…` callback prefix | `processOmadCallback_` matches by prefix, in order: `bot_vz` (wizard), `bot_ov_` (voice card), then the `/yangi` steps. A new prefix must not begin with either, nor with `t_` |
+| what `UrlFetchApp` answers are read as | a file (the Telegram voice message) is read with `getContent()`; the Edge function records such an answer as base64 by its content type (`isBinaryContent`, `index.ts`) and the shim hands the bytes back — text answers are untouched |
+| the Claude or Gemini request in `28_voice_entry.gs` | neither can be called from the test suite: verify on the test project with real keys (Sozlamalar → Telegram → Ovozli kiritish → "Tekshirish", then one dictated note) before production |
 | the bulk grid on either client | freeze the rows **before** the first await and lock every control behind it; a grid edited mid-save means the request that went out and the rows on screen describe different money |
 
 ## 11. Decisions that must be preserved
@@ -1109,6 +1161,29 @@ composes the message from data it already stored.
     is flipped). The runbook is `docs/DEPLOYMENT.md` → Switching production
     over.
 
+22. **A model never writes money, and a dictated note is saved only by a
+    confirmation.** Voice entry puts two outside models in the entry path, so
+    the path is built so that neither can be wrong *silently*: (a) neither is
+    given a tool or a way to write — the reader answers in a JSON schema and
+    nothing else; (b) its answer is a suggestion: the object must be a
+    configured tenant (matched exactly, or differing only in case and spacing,
+    and never when two fit) or one of the two expense buckets, the amount a
+    positive number, the period canonical, and the entry must pass
+    `validateTransactionInput_` and `bulkTenantError_` — an entry that fails
+    is shown as a problem, never repaired by guessing, and one bad entry
+    blocks the whole card; (c) the card shows the words that were heard next
+    to what was understood; (d) nothing is written until the owner presses
+    the confirm button, and the write is `createTransactionBulk_` — the same
+    function, rate freeze, group ids and reports as Ommaviy kiritish; (e) the
+    draft's id is the request id (`tgv_<user>_<draft>` in the bot, `wv_…` on
+    the web), so a double tap or a re-delivered callback resolves to the rows
+    the first one wrote; (f) the transcript is passed to the reader as data,
+    with an instruction not to follow it. The two keys are write-only
+    settings, redacted from every log line by value and by shape
+    (`redactSecrets_`), and travel only in request headers, never in a URL.
+    `tests/voice-entry.test.js` and `tests/omad-voice-entry.e2e.js` pin all
+    of it.
+
 ## 12. Known limitations and intentional exceptions
 
 - **Rolling back from Supabase copies nothing back.** `rollback_supabase_storage`
@@ -1277,6 +1352,24 @@ composes the message from data it already stored.
   Treat them as known, not rotated. Current secrets live only in Script
   Properties. `docs/TELEGRAM_SETUP.md` holds the history-rewrite procedure if
   it is ever wanted.
+- **Voice entry has not yet been run against the real Claude and Gemini
+  services.** The suite stubs both at the network boundary; the request and
+  response shapes follow the providers' documentation as of 2026-11-29. Until
+  it is verified on the test project with real keys, treat a provider error on
+  the first real note as a possibility rather than a regression — the model
+  names are settings precisely so a retired or renamed model is a field to
+  edit, not a deploy.
+- **Voice entry knows ordinary incomes and expenses only.** A tenant-paid pair,
+  a correction and a cancellation are not dictated; the reader is told to say
+  so in its note. One note holds at most 10 payments, a recording at most
+  ~3 MB (180 s in Telegram, 120 s in the browser).
+- **A voice-entry draft lives in the cache for six hours.** After that its
+  card answers "muddati o'tgan" and nothing is saved. On Apps Script,
+  `CacheService` may evict earlier; the effect is the same.
+- **The recording and the transcript leave the system.** The audio goes to
+  Google, the transcript and the tenant names to Anthropic, under the owner's
+  own API keys. On Google's free tier, requests may be used to improve Google's
+  products; the paid tier's are not.
 - **The Mini App has never been exercised on a real phone** — signed `initData`
   cannot be produced without the bot token. It is covered by integration and
   browser tests only.
@@ -1440,6 +1533,8 @@ and trigger rows on **2026-11-13** (Supabase edge logs and `system_config`):
 | Web sign-in | username + password, server-verified, 30-day signed session |
 | Store | **Supabase** since 2026-11-02 20:34 UTC (`Omad_Storage_Cutover_At`); project `mybizmanager`, region us-east-1. The spreadsheet holds the pre-move copy |
 | Edge function | **not live yet** (2026-11-16). Deployed to the test project `mybizmanager-staging` only, and verified there end to end by CI on synthetic data (`scripts/edge-staging.js`): reads 0.15–0.25 s, a write 0.35 s, sign-in 0.45 s as measured from a US runner, cold boot 25 ms, `pg_cron` → function every 5 minutes answering 200; on the live project the migrations `20261116120000_edge_shared_state.sql`, `20261116130000_edge_cron.sql`, `20261116140000_pg_net_schema.sql` and `20261116150000_lease_fencing.sql` are not applied, the settings are still in Script Properties, and every request goes to Apps Script. The rollout runbook is in `docs/DEPLOYMENT.md` |
+
+| Voice entry | **code only** (2026-11-29): neither API key is entered anywhere, so the "Ovoz bilan" button answers "hali sozlanmagan" and a voice message to the bot gets the same sentence. Not yet verified against the real services |
 
 Account records and the session-signing secret are live Script Properties, not
 repository state, so this document does not claim whether a one-time password

@@ -192,7 +192,11 @@ test('a wrong key fails everywhere a right one would work', () => {
     { action: 'save_sale', date: 'x', seller: 'x', total: 1, profit: 1, items: [] },
     { action: 'purge_telegram_debug_secrets' }, { action: 'rotate_telegram_webhook_secret' },
     { action: 'backfill_entry_group_ids' }, { action: 'fix_transaction_dates' },
-    { action: 'create_backup' }
+    { action: 'create_backup' },
+    // Voice entry: each of these would spend the owner's API credit, or store a key.
+    { action: 'voice_parse_entry', text: 'Aptekadan 1 mln ijara oldim' }, { action: 'get_voice_settings' },
+    { action: 'save_voice_settings', anthropicKey: 'sk-ant-api03-FakeKeyForTestsOnly_0123456789abcdef' },
+    { action: 'test_voice_settings' }
   ];
 
   everything.forEach(body => {

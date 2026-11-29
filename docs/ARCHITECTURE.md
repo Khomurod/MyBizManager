@@ -88,6 +88,7 @@ file for file. See [DEPLOYMENT.md](DEPLOYMENT.md).
 | `25_supabase_import.gs` | The move from Sheets to Supabase: preview, copy + verify + switch, verify, rollback |
 | `26_property_store.gs` | Moves the shared settings between Script Properties and the `app_properties` table (both directions, verified; the Edge function's ready marker is written last and deleted first; its `EDGE_*` rows never move); `edgeServesGroup_` |
 | `27_database_backup.gs` | The nightly copy of the business tables into Google spreadsheets in Drive, in the original sheet layout; rotation and health check |
+| `28_voice_entry.gs` | Voice entry: speech-to-text (Gemini), transcript-to-entries (Claude API), the checked draft, the web actions, the Telegram confirmation card and its callbacks, and the two API keys as settings. See [Voice entry](#voice-entry) |
 
 The task-management feature (`/tasks`) is documented separately in
 **[TASKS.md](TASKS.md)**. It is an isolated module: dedicated `Tasks` and
@@ -135,7 +136,11 @@ scripts, in order, sharing one global scope:
 `03-exchange-rates.js` → `04-tenants.js` → `05-planned-expenses.js` →
 `06-api.js` → `07-dashboard.js` → `08-entry.js` → `09-history.js` →
 `10-settings.js` → `10b-system.js` → `11-telegram-settings.js` → `12-app.js` →
-`13-bulk.js`.
+`13-bulk.js` → `14-voice.js`.
+
+`14-voice.js` (the "Ovoz bilan" dialog and its settings card) comes after
+`13-bulk.js` because "Tahrirlash" hands a draft to the bulk grid, and it wraps
+`switchTab` once more.
 
 `13-bulk.js` is last on purpose: it wraps `switchTab` and `callBackend`, both
 of which `12-app.js` defines or replaces, so loading it earlier would wrap a
@@ -309,6 +314,9 @@ Secrets and configuration that must never reach the browser.
 | `TELEGRAM_WEBHOOK_STATUS` | no | JSON status snapshot |
 | `TELEGRAM_LAST_SUCCESS` | no | `{ action, at }` |
 | `TELEGRAM_LAST_ERROR` | no | `{ action, message, at }` — redacted |
+| `ANTHROPIC_API_KEY` | **yes** | Voice entry: the Claude API key (`sk-ant-…`). Sent only as the `x-api-key` header |
+| `VOICE_STT_API_KEY` | **yes** | Voice entry: the Google Gemini API key. Sent only as the `x-goog-api-key` header |
+| `VOICE_PARSE_MODEL` / `VOICE_STT_MODEL` | no | Optional model names; absent means `claude-sonnet-5-5` / `gemini-3.8-flash` |
 
 ## API actions (`doPost`)
 
@@ -350,6 +358,8 @@ Café actions additionally accept the café roles described in the permissions s
 | `preview_` / `apply_` / `verify_` / `cutover_` / `rollback_omad_migration` | **yes** | The migration sequence, above |
 | `create_transaction_batch` / `create_transaction` / `correct_transaction` / `cancel_transaction` / `list_transactions` / `get_transaction` / `get_transaction_history` | **yes** | Append-only V2 ledger actions. New multi-line web entries use the batch action; edits deliberately keep the single-row correction/cancel path |
 | `create_transaction_bulk` | **yes** | Many business actions in one submission. Routed through `isLedgerAction_` like the batch action, so it inherits the same role list |
+| `voice_parse_entry` | **yes** | `{ text }` or `{ audio: { mime, data } }` (base64) → `{ transcript, entries, note, canConfirm }`. **Writes nothing**; the page saves a confirmed draft with `create_transaction_bulk`. Rate limited (`voice`, 20/min) |
+| `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The test reads each provider's model description, which costs nothing |
 | `get_tasks` (**POST only**) / `save_task` / `cancel_task` / `pause_routine` / `resume_routine` / `skip_occurrence` / `complete_occurrence` / `reopen_occurrence` | **yes** | The task board — reads included; see [TASKS.md](TASKS.md) |
 | `mini_home` / `mini_omad` / `mini_cafe` / `mini_tasks` | initData | Mini App reads — server-computed summaries |
 | `mini_save_transaction` / `mini_tenant_paid` / `mini_bulk_entry` / `mini_task_action` | initData | Mini App writes, through the shared implementations. Attribution fields come from the verified identity, never from the request |
@@ -686,6 +696,7 @@ message from data it already stored:
 | `create_transaction_batch` / `create_transaction` / `correct_transaction` / `cancel_transaction` | Queues one server-composed report for the affected business group after the ledger change succeeds |
 | `create_transaction_bulk` / `mini_bulk_entry` | Queues **one report per entry** — each keeps its own group, so a later correction still edits its own card. `enqueueLedgerReportsBatch_` writes them all against one read of the queue |
 | Telegram `/yangi` | Saves the transaction, then queues its own report |
+| A confirmed voice-entry card (Telegram or web) | `createTransactionBulk_`, then one report per entry, exactly as `create_transaction_bulk` |
 
 Every one of those becomes a **job on `Omad_Job_Queue`**, so a Telegram outage
 degrades to "the report is late", never "the money is wrong". Jobs are claimed
@@ -1111,9 +1122,17 @@ in parallel, `muteHttpExceptions`, Apps Script's exception texts),
 the backend reads from `app_properties` itself), a `LockService` that is
 always free (the lock that matters is the `app_lease` row the backend takes),
 `Utilities` (Tashkent `formatDate`, synchronous HMAC/SHA from `lib/sha256.js`,
-UUIDs), `Date` fixed to Tashkent (`lib/zoned-date.js`), and stand-ins for
+UUIDs, `base64Encode` / `base64Decode`), `Date` fixed to Tashkent (`lib/zoned-date.js`), and stand-ins for
 `ContentService`, `HtmlService` and `ScriptApp`. `SpreadsheetApp` refuses:
 the Edge runtime only ever runs on the Supabase store.
+
+An answer is recorded as text, with one exception: a response whose content
+type is `audio/*`, `video/*`, `image/*`, `application/ogg` or
+`application/octet-stream` is a file, and `index.ts` records it as base64
+(`isBinaryContent`). The shim's `getContent()` returns its bytes (and
+`base64Encode` hands back the recorded base64 rather than rebuilding it on
+every replay). The one caller is voice entry, downloading a Telegram voice
+message.
 
 ### Endpoints
 
@@ -1180,6 +1199,72 @@ constant-time, at least 16 characters); anything else needs an omad_admin
 session. `edgeCronSecret_` reads `EDGE_CRON_SECRET` like any setting once the
 settings are in the database, and straight from `app_properties` before that,
 so the copy does not wait for the settings move.
+
+## Voice entry
+
+`28_voice_entry.gs`, `assets/omad/14-voice.js`. The rules are in the App Brief
+(§11.22); this is the mechanism.
+
+```
+web: MediaRecorder → base64 ─┐                              ┌─ web: card in the dialog → create_transaction_bulk
+                             ├─ buildVoiceDraft_(doc, …) ───┤
+bot: voice → getFile → bytes ┘   1. voiceTranscribe_         └─ bot: card + buttons → handleVoiceTelegramCallback_
+     (or typed text: step 2)     2. voiceParseWithClaude_                              → createTransactionBulk_
+                                 3. normalizeVoiceEntries_
+```
+
+1. **Speech → text.** `POST …/v1beta/interactions` (Gemini Interactions API)
+   with `{ model, store: false, input: [{type:"text"}, {type:"audio", data,
+   mime_type}], generation_config: { thinking_level: "low" } }`. The prompt
+   asks for a verbatim transcript — Uzbek in Latin, Russian in Cyrillic — and
+   lists the tenant names so they are spelt the app's way. The text is read
+   from the `model_output` steps (older `outputs[]` shape accepted). A 400 is
+   retried once as the plain request, because a model that does not take one
+   optional setting refuses the whole call. The browser's container type is
+   mapped to what the service names (`audio/webm;codecs=opus` → `audio/webm`,
+   `audio/mp4` → `audio/m4a`); anything not on `VOICE_AUDIO_TYPES` is refused.
+2. **Text → entries.** `POST …/v1/messages` with `output_config.format`
+   (`json_schema`: `entries[] {type, object, amount, currency, method, period,
+   comment}`, `note`), `output_config.effort: "low"`, and `fallbacks:
+   "default"` under the `server-side-fallback-2026-07-01` beta; a 400 is
+   retried once without the fallback, since the model is a setting and not
+   every model takes one. No `thinking`, no sampling parameters, no tools.
+   `stop_reason` is checked before the content is read: `refusal` and
+   `max_tokens` are errors, never entries. The user message carries today's
+   date, the current period, the tenant list and the transcript inside
+   `<transcript>` tags.
+3. **Entries → draft.** `normalizeVoiceEntries_` rebuilds each entry from
+   scratch (see the Brief) and attaches `problem` (`""` when it can be saved)
+   and, for an unrecognised object, `heard`. `canConfirm` is true only when
+   there is at least one entry and none has a problem.
+
+**The Telegram side.** `handleOmadTelegramUpdate_` hands a `message.voice` —
+after the private-chat check and the authorization gate, which the handler
+repeats — to `handleVoiceTelegramMessage_`. It marks the message seen
+(`voice_seen_<chat>_<message>`), refuses a recording over 180 s / ~3 MB before
+downloading it, charges the `voice` rate limit, sends a placeholder, builds the
+draft and edits the placeholder into the card. A confirmable draft is stored as
+`vdraft_<fromId>_<draftId>` (`{ state, transcript, note, entries }`, entries
+already in bulk shape) for six hours. `processOmadCallback_` routes
+`bot_ov_ok:` / `bot_ov_no:` to `handleVoiceTelegramCallback_` before the
+`/yangi` session is read. Confirm: `createTransactionBulk_` with request id
+`tgv_<fromId>_<draftId>`, source `Telegram`, created by `telegram_voice`; the
+draft is marked `saved` before anything else can fail, reports are queued, the
+card is edited, and the queue is drained. A refused save leaves the card and
+both buttons. Cancel removes the draft; a saved draft cannot be cancelled from
+the card (that is a cancellation in Tarix, with its own record).
+
+**The web side.** The dialog records with `MediaRecorder` (WebM/Opus in
+Chromium and Firefox, MP4/AAC in Safari, 32 kbit/s, 120 s at most), or takes
+typed text, and calls `voice_parse_entry`. It holds the draft itself — the
+server stores nothing for the web — together with a request id minted when the
+draft arrived, so every press of the confirm button is the same submission.
+Each recording owns its chunks and its "discarded" flag, because a recorder
+stops asynchronously and a thrown-away one can finish after the next has begun.
+
+**Keys.** `voiceFetch_` is the only place either key is used. It never throws
+and never logs; a provider's error text reaches the user through
+`voiceApiError_`, shortened and passed through `redactSecrets_`.
 
 ## Migration and cutover
 

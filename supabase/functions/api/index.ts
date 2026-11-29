@@ -146,8 +146,24 @@ async function loadConfig(): Promise<Config> {
 
 // ------------------------------------------------------------- the I/O
 
-type Answer = { code?: number; text?: string; headers?: Record<string, string>; transportError?: string };
+type Answer = { code?: number; text?: string; base64?: string; headers?: Record<string, string>; transportError?: string };
 type Work = { kind: 'fetch'; request: Any } | { kind: 'fetchAll'; requests: Any[] };
+
+/** Content that is bytes rather than text. Everything the backend reads with getContentText() is not on it. */
+function isBinaryContent(contentType: string | null): boolean {
+  const type = String(contentType || '').split(';')[0].trim().toLowerCase();
+  return type === 'application/octet-stream' || type === 'application/ogg' ||
+    type.startsWith('audio/') || type.startsWith('video/') || type.startsWith('image/');
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = '';
+  // In pieces: one String.fromCharCode call cannot take a whole file as arguments.
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
 
 /** One request the backend asked for, done for real. Never throws: a failure is part of the answer. */
 async function doFetch(request: Any): Promise<Answer> {
@@ -159,9 +175,15 @@ async function doFetch(request: Any): Promise<Answer> {
       redirect: 'follow',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
     });
-    const text = await res.text();
     const headers: Record<string, string> = {};
     res.headers.forEach((value, name) => { headers[name] = value; });
+    // A file -- the voice message the backend downloads from Telegram -- is
+    // recorded as base64: reading it as text would replace every byte that is
+    // not valid UTF-8, and the backend asks for it with getContent().
+    if (res.ok && isBinaryContent(res.headers.get('content-type'))) {
+      return { code: res.status, text: '', base64: toBase64(new Uint8Array(await res.arrayBuffer())), headers };
+    }
+    const text = await res.text();
     return { code: res.status, text, headers };
   } catch (error) {
     const host = (() => { try { return new URL(request.url).host; } catch (_e) { return 'the server'; } })();

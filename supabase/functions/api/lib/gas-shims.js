@@ -164,10 +164,17 @@
         };
       },
       base64Encode: function (value) {
+        // The bytes of a downloaded file (httpResponse.getContent) arrive with
+        // the base64 they were recorded as. A replayed run encodes the same
+        // file again on every pass, so it is handed back rather than rebuilt.
+        if (value && typeof value.__base64 === 'string') return value.__base64;
         var bytes = typeof value === 'string' ? sha.utf8(value) : sha.toBytes(value);
         var binary = '';
-        for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i] & 0xff);
         return btoa(binary);
+      },
+      base64Decode: function (value) {
+        return sha.toSigned(base64ToBytes(String(value)));
       },
       sleep: function () {}
     };
@@ -181,12 +188,31 @@
 
   // ------------------------------------------------------------ the network
 
-  /** A recorded answer, shaped like UrlFetchApp's HTTPResponse. */
+  function base64ToBytes(text) {
+    var binary = atob(text);
+    var bytes = new Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  /**
+   * A recorded answer, shaped like UrlFetchApp's HTTPResponse.
+   *
+   * An answer is text unless whoever performed the request recorded `base64`
+   * instead -- a file (a Telegram voice message), whose bytes do not survive
+   * being read as text. `getContent()` is how the backend asks for those.
+   */
   function httpResponse(answer) {
     var headers = answer.headers || {};
     return {
       getResponseCode: function () { return answer.code; },
-      getContentText: function () { return answer.text; },
+      getContentText: function () { return answer.text || ''; },
+      getContent: function () {
+        if (typeof answer.base64 !== 'string') return signedBytes(answer.text || '');
+        var bytes = sha.toSigned(base64ToBytes(answer.base64));
+        bytes.__base64 = answer.base64;
+        return bytes;
+      },
       getHeaders: function () { return headers; },
       getAllHeaders: function () { return headers; }
     };

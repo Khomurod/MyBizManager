@@ -249,6 +249,13 @@ function handleOmadTelegramUpdate_(update, doc, configSheet) {
     return okHtmlOutput_();
   }
 
+  // A voice message is a dictated transaction (28_voice_entry.gs). It ends in
+  // a confirmation card, never in a row, and leaves a /yangi session alone.
+  if (isVoiceTelegramMessage_(message)) {
+    handleVoiceTelegramMessage_(message, chatId, fromId, doc, cache, { voice: message.voice });
+    return okHtmlOutput_();
+  }
+
   var text = String((message && message.text) || "").trim();
   if (text === "/yangi" || text.indexOf("/yangi ") === 0) {
     cache.remove(key);
@@ -267,6 +274,14 @@ function handleOmadTelegramUpdate_(update, doc, configSheet) {
         ]
       ]
     });
+    return okHtmlOutput_();
+  }
+
+  // The same note, typed instead of spoken: only when no wizard is waiting for
+  // an answer, so an amount typed for /yangi is never read as a dictation.
+  var session = safeParseJSON_(cache.get(key), null);
+  if ((!session || !session.step) && isVoiceTypedNote_(text)) {
+    handleVoiceTelegramMessage_(message, chatId, fromId, doc, cache, { text: text });
     return okHtmlOutput_();
   }
 
@@ -290,6 +305,13 @@ function processOmadCallback_(callback, chatId, key, cache, doc, configSheet, fr
   // discipline.
   if (data.indexOf("bot_vz") === 0) {
     handleTaskWizardCallback_(callback, chatId, key, cache, data, doc, fromId);
+    return;
+  }
+
+  // The buttons under a voice-entry card. Its draft lives under its own cache
+  // key, so this too is answered before the accounting session is read.
+  if (isVoiceTelegramCallback_(data)) {
+    handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache);
     return;
   }
 

@@ -400,7 +400,13 @@ function loadScript(options = {}) {
       newBlob: value => ({
         getBytes: () => Array.from(Buffer.from(String(value), 'utf8')).map(b => (b > 127 ? b - 256 : b)),
         getDataAsString: () => String(value)
-      })
+      }),
+
+      // (Byte[]) or (String) in, as Apps Script takes them; signed bytes out.
+      base64Encode: value => (typeof value === 'string'
+        ? Buffer.from(value, 'utf8')
+        : Buffer.from(Array.from(value).map(b => b & 0xff))).toString('base64'),
+      base64Decode: value => Array.from(Buffer.from(String(value), 'base64')).map(b => (b > 127 ? b - 256 : b))
     },
 
     Session: {
@@ -566,11 +572,19 @@ function installEdgeRuntime(sandbox, supabase, cacheStore, options) {
     return false;
   };
 
-  const answer = response => ({
-    code: response.getResponseCode(),
-    text: String(response.getContentText() || ''),
-    headers: typeof response.getHeaders === 'function' ? (response.getHeaders() || {}) : {}
-  });
+  const answer = response => {
+    const recorded = {
+      code: response.getResponseCode(),
+      text: String(response.getContentText() || ''),
+      headers: typeof response.getHeaders === 'function' ? (response.getHeaders() || {}) : {}
+    };
+    // A stub that answers with bytes is a file: recorded the way index.ts
+    // records one, so the shim's getContent() is what the test exercises.
+    if (typeof response.getContent === 'function') {
+      recorded.base64 = Buffer.from(Array.from(response.getContent()).map(b => b & 0xff)).toString('base64');
+    }
+    return recorded;
+  };
   const cacheAnswer = request => {
     const parsed = new URL(request.url);
     const keyFilter = parsed.searchParams.get('key');
