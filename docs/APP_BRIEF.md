@@ -1344,7 +1344,9 @@ composes the message from data it already stored.
     (`Voice_Stt_Health.active` in System_Config) and leaving out any the last
     check did not find (404). A model that is busy, out of quota, unknown or
     refuses the request hands it to the next at once; a refused key or an
-    unreachable service ends the round, since every model would say the same.
+    unreachable service ends the round, since every model would say the same,
+    and is the failure reported. The remembered model is skipped too when the
+    last check did not find it.
     When all fail and one was busy, the first is asked once more after a
     1.5 s pause (at once on the Edge runtime, which has no sleep). The model
     that answered is remembered and asked first next time. Claude gets one

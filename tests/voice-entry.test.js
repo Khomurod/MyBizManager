@@ -1169,6 +1169,51 @@ test('a model Google does not know does not hide that the others were busy', () 
   assert.ok(!said.includes('404'));
 });
 
+test('a refused key after a busy model is what the owner hears about, and no further model is asked', () => {
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        models.push(modelOf(params));
+        return modelOf(params) === 'gemini-3.8-flash' ? busy() : json({ error: { code: 403, message: 'denied' } }, 403);
+      }
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.deepStrictEqual(models, ['gemini-3.8-flash', 'gemini-3.5-flash']);
+  const said = shown(gas);
+  assert.ok(said.includes('kalitni qabul qilmadi'), said);
+  assert.ok(!said.includes('hozir band'));
+  if (!EDGE) assert.deepStrictEqual(gas.__sleeps, [], 'no pause: asking again would not help');
+});
+
+test('a plain retry that cannot reach Google ends the round', () => {
+  let asked = 0;
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        asked += 1;
+        if (JSON.parse(params.payload).generation_config) return json({ error: { code: 400, message: 'Unknown field' } }, 400);
+        throw new Error('connection reset');
+      }
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.strictEqual(asked, 2, 'one model, asked twice; the others are not tried');
+  assert.ok(shown(gas).includes("bog'lanib bo'lmadi"));
+});
+
+test('a model the last check did not find is not asked first even if it was the one remembered', () => {
+  const models = [];
+  const gas = boot({ script: { gemini: (url, params) => { models.push(modelOf(params)); return geminiAnswer('Aptekadan bir million oldim'); } } });
+  writeConfig(gas, 'Voice_Stt_Health', JSON.stringify({
+    active: 'gemini-3.8-flash', checkedAt: Date.now(),
+    results: [{ model: 'gemini-3.8-flash', code: 404, ms: 10 }, { model: 'gemini-3.5-flash', code: 503, ms: 10 }]
+  }));
+  dictate(gas);
+  assert.deepStrictEqual(models, ['gemini-3.5-flash']);
+});
+
 test('a model chosen in Sozlamalar is asked first, and the list stands behind it', () => {
   const models = [];
   const gas = boot({

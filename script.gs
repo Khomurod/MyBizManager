@@ -19716,7 +19716,9 @@ function voiceSttOrder_(health) {
     if (results[i] && results[i].code === 404) missing[results[i].model] = true;
   }
   var order = [];
-  if (health && health.active && preferred.indexOf(health.active) !== -1) order.push(health.active);
+  if (health && health.active && preferred.indexOf(health.active) !== -1 && !missing[health.active]) {
+    order.push(health.active);
+  }
   for (var j = 0; j < preferred.length; j++) {
     if (order.indexOf(preferred[j]) === -1 && !missing[preferred[j]]) order.push(preferred[j]);
   }
@@ -19744,7 +19746,9 @@ function voiceGeminiAsk_(model, input) {
   // request, so it is asked again without it. `store: false` is not a
   // setting to drop: a recording is never sent in a form the service keeps.
   var plain = send({ model: model, input: input, store: false });
-  return plain.code === 200 || voiceServiceBusy_(plain) ? plain : first;
+  // The second answer wins when it says more than "bad request": success,
+  // busy, or a failure that ends the round (refused key, no connection).
+  return plain.code === 200 || voiceServiceBusy_(plain) || voiceSttStopsHere_(plain) ? plain : first;
 }
 
 /**
@@ -19765,13 +19769,15 @@ function voiceAskListeners_(doc, input) {
     var answer = voiceGeminiAsk_(order[i], input);
     if (answer.code === 200) return voiceHeardBy_(doc, health, order[i], answer);
     if (voiceServiceBusy_(answer)) anyBusy = true;
-    // What is reported is the first real failure: an unknown model says
-    // nothing about why the others could not answer.
-    if (!reported || (reported.code === 404 && answer.code !== 404)) reported = answer;
+    // A failure that ends the round is the one reported: it is why no other
+    // model was asked. Otherwise the first real failure is, since an unknown
+    // model says nothing about why the others could not answer.
     if (voiceSttStopsHere_(answer)) {
+      reported = answer;
       stopped = true;
       break;
     }
+    if (!reported || (reported.code === 404 && answer.code !== 404)) reported = answer;
   }
   if (!stopped && anyBusy) {
     voiceBusyPause_();
