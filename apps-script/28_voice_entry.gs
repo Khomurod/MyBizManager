@@ -40,6 +40,14 @@ var VOICE_PROP_PARSE_MODEL = "VOICE_PARSE_MODEL";
 var VOICE_PARSE_DEFAULT_MODEL = "claude-sonnet-5-5";
 /** The model that hears the audio, unless Sozlamalar names another. */
 var VOICE_STT_DEFAULT_MODEL = "gemini-3.8-flash";
+/**
+ * Asked for one recording when the chosen model stays overloaded (Google's
+ * 503 "high demand" on gemini-3.8-flash, November 2026): Google's stable Flash,
+ * on capacity of its own. The setting is not changed.
+ */
+var VOICE_STT_FALLBACK_MODEL = "gemini-3.5-flash";
+/** The pause before a busy service is asked once more. The Edge runtime has no sleep and asks at once. */
+var VOICE_BUSY_PAUSE_MS = 1500;
 
 var VOICE_ANTHROPIC_URL = "https://api.anthropic.com/v1/";
 var VOICE_ANTHROPIC_VERSION = "2026-10-21";
@@ -268,6 +276,19 @@ function voiceFetch_(url, options) {
   return { code: Number(response.getResponseCode()) || 0, body: safeParseJSON_(text, null), text: text };
 }
 
+/**
+ * "Busy right now", not "wrong request": the same call may well succeed in a
+ * moment. Neither service writes anything, so asking again is harmless.
+ */
+function voiceServiceBusy_(answer) {
+  var code = answer ? answer.code : 0;
+  return code === 500 || code === 502 || code === 503 || code === 504 || code === 529;
+}
+
+function voiceBusyPause_() {
+  try { Utilities.sleep(VOICE_BUSY_PAUSE_MS); } catch (ignored) {}
+}
+
 /** The service's own explanation of a failure, short and with every secret removed. */
 function voiceApiError_(service, answer) {
   if (!answer || answer.unreachable || !answer.code) {
@@ -285,6 +306,11 @@ function voiceApiError_(service, answer) {
   }
   if (answer.code === 429) {
     return service + " limiti tugadi yoki balans yetarli emas (429)." + (detail ? " — " + detail : "");
+  }
+  if (voiceServiceBusy_(answer)) {
+    // The service's own words here are an English "try again later".
+    return service + " hozir band (" + answer.code + "): xizmat ortiqcha yuklangan. " +
+      "Bir-ikki daqiqadan keyin qayta urinib ko'ring.";
   }
   return service + " xatosi (" + answer.code + ")" + (detail ? ": " + detail : ".");
 }
@@ -403,16 +429,31 @@ function voiceTranscribe_(audioBase64, mime, context) {
 
   // `store: false`: a recording of the owner talking about money is not kept
   // by the service for later retrieval.
-  var answer = send({
-    model: voiceSttModel_(), input: input, store: false,
-    generation_config: { thinking_level: "low" }
-  });
-  if (answer.code === 400) {
+  var ask = function (model) {
+    var first = send({
+      model: model, input: input, store: false,
+      generation_config: { thinking_level: "low" }
+    });
+    if (first.code !== 400) return first;
     // A model that does not take the thinking setting refuses the whole
     // request, so it is asked again without it. `store: false` is not a
     // setting to drop: a recording is never sent in a form the service keeps.
-    var plain = send({ model: voiceSttModel_(), input: input, store: false });
-    if (plain.code === 200) answer = plain;
+    var plain = send({ model: model, input: input, store: false });
+    return plain.code === 200 || voiceServiceBusy_(plain) ? plain : first;
+  };
+
+  // A busy model is asked once more after a pause; if it is still busy, the
+  // stable model hears this one recording. Its own failure is not reported in
+  // place of the busy answer, which is the one that says what happened.
+  var model = voiceSttModel_();
+  var answer = ask(model);
+  if (voiceServiceBusy_(answer)) {
+    voiceBusyPause_();
+    answer = ask(model);
+  }
+  if (voiceServiceBusy_(answer) && model !== VOICE_STT_FALLBACK_MODEL) {
+    var spare = ask(VOICE_STT_FALLBACK_MODEL);
+    if (spare.code === 200) answer = spare;
   }
   if (answer.code !== 200) return { ok: false, message: voiceApiError_("Gemini API", answer) };
 
@@ -583,12 +624,20 @@ function voiceParseWithClaude_(transcript, context, corrections) {
     });
   };
 
-  var answer = send(true);
-  if (answer.code === 400) {
+  var ask = function () {
+    var first = send(true);
+    if (first.code !== 400) return first;
     // Not every model takes a fallback (the smallest ones refuse the field),
     // and the model is a setting. The request without it is valid everywhere.
     var plain = send(false);
-    if (plain.code === 200) answer = plain;
+    return plain.code === 200 || voiceServiceBusy_(plain) ? plain : first;
+  };
+
+  // An overloaded service (529, 503) is asked once more after a pause.
+  var answer = ask();
+  if (voiceServiceBusy_(answer)) {
+    voiceBusyPause_();
+    answer = ask();
   }
   if (answer.code !== 200 || !answer.body) return { ok: false, message: voiceApiError_("Claude API", answer) };
 

@@ -317,7 +317,7 @@ Secrets and configuration that must never reach the browser.
 | `TELEGRAM_LAST_ERROR` | no | `{ action, message, at }` — redacted |
 | `ANTHROPIC_API_KEY` | **yes** | Voice entry: the Claude API key (`sk-ant-…`). Sent only as the `x-api-key` header |
 | `VOICE_STT_API_KEY` | **yes** | Voice entry: the Google Gemini API key. Sent only as the `x-goog-api-key` header |
-| `VOICE_PARSE_MODEL` / `VOICE_STT_MODEL` | no | Optional model names; absent means `claude-sonnet-5-5` / `gemini-3.8-flash` |
+| `VOICE_PARSE_MODEL` / `VOICE_STT_MODEL` | no | Optional model names; absent means `claude-sonnet-5-5` / `gemini-3.8-flash`. A recording the chosen Gemini model is still too busy for after one retry goes to `gemini-3.5-flash`; the setting is not changed |
 
 ## API actions (`doPost`)
 

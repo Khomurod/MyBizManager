@@ -1071,6 +1071,144 @@ test('the listener is asked again in the plainest form when it refuses an option
   assert.ok(card.text.includes('Aptekadan bir million oldim'));
 });
 
+// ------------------------------------------------------- a busy service
+
+const EDGE = process.env.MBM_RUNTIME === 'edge';
+const busy = (code = 503) => json({
+  error: { code, message: 'gemini-3.8-flash is currently experiencing high demand. Please try again later.', status: 'UNAVAILABLE' }
+}, code);
+/** Everything the owner was shown, sent or edited in. */
+const shown = gas => gas.__sentMessages.map(m => m.text).concat(edits(gas).map(e => e.text)).join('\n');
+
+test('a busy listener is asked once more after a pause, and what it then hears becomes a card', () => {
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        models.push(JSON.parse(params.payload).model);
+        return models.length === 1 ? busy() : geminiAnswer('Aptekadan bir million oldim');
+      }
+    }
+  });
+  const card = dictate(gas);
+  assert.deepStrictEqual(models, ['gemini-3.8-flash', 'gemini-3.8-flash']);
+  // The Edge runtime has no sleep: there the second ask goes at once.
+  if (!EDGE) assert.deepStrictEqual(gas.__sleeps, [1500]);
+  assert.ok(card.text.includes('Aptekadan bir million oldim'));
+  assert.strictEqual(buttons(card).length, 2);
+});
+
+test('a listener still busy after the pause hands this recording to the stable model; the setting stays', () => {
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        const model = JSON.parse(params.payload).model;
+        models.push(model);
+        return model === 'gemini-3.5-flash' ? geminiAnswer('Aptekadan bir million oldim') : busy();
+      }
+    }
+  });
+  const card = dictate(gas);
+  assert.deepStrictEqual(models, ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.5-flash']);
+  assert.ok(card.text.includes('Aptekadan bir million oldim'));
+  assert.ok(!gas.__properties.VOICE_STT_MODEL, 'the owner\'s choice of model is not rewritten');
+});
+
+test('when every listener is busy the owner is told so in Uzbek, and nothing is drafted', () => {
+  const models = [];
+  const gas = boot({ script: { gemini: (url, params) => { models.push(JSON.parse(params.payload).model); return busy(); } } });
+  gas.doPost(postEvent(voiceUpdate()));
+
+  assert.strictEqual(models.length, 3);
+  const said = shown(gas);
+  assert.ok(said.includes('Gemini API hozir band (503)'), said);
+  assert.ok(said.includes('daqiqadan keyin qayta'));
+  assert.ok(!said.includes('high demand'), 'not the service\'s English');
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 0);
+  assert.strictEqual(draftKeys(gas).length, 0);
+  assert.strictEqual(transactions(gas).length, 0);
+});
+
+test('a recording in the web app gets the same retries and the same Uzbek answer', () => {
+  const models = [];
+  const gas = boot({ script: { gemini: (url, params) => { models.push(JSON.parse(params.payload).model); return busy(); } } });
+  const answer = post(gas, { action: 'voice_parse_entry', audio: { mime: 'audio/webm', data: 'AAAA' } });
+  assert.deepStrictEqual(models, ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.5-flash']);
+  assert.strictEqual(answer.status, 'error');
+  assert.match(answer.message, /Gemini API hozir band \(503\)/);
+  assert.notStrictEqual(answer.code, 'voice_not_configured', 'the settings are fine: no way to them is offered');
+});
+
+test('a stable model that cannot help does not hide that the chosen one was busy', () => {
+  const gas = boot({
+    script: {
+      gemini: (url, params) => (JSON.parse(params.payload).model === 'gemini-3.5-flash'
+        ? json({ error: { code: 404, message: 'models/gemini-3.5-flash is not found' } }, 404)
+        : busy())
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  const said = shown(gas);
+  assert.ok(said.includes('Gemini API hozir band (503)'), said);
+  assert.ok(!said.includes('404'));
+});
+
+test('when the chosen model is the stable one, a busy answer is not asked a third time', () => {
+  let asked = 0;
+  const gas = boot({
+    properties: { VOICE_STT_MODEL: 'gemini-3.5-flash' },
+    script: { gemini: () => { asked += 1; return busy(); } }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.strictEqual(asked, 2);
+});
+
+test('a refused key is not asked again: only "busy" is', () => {
+  let asked = 0;
+  const gas = boot({
+    script: { gemini: () => { asked += 1; return json({ error: { code: 403, message: 'API key not valid' } }, 403); } }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.strictEqual(asked, 1);
+  assert.ok(shown(gas).includes('kalitni qabul qilmadi'));
+  if (!EDGE) assert.deepStrictEqual(gas.__sleeps, []);
+});
+
+test('an overloaded reader is asked once more after a pause', () => {
+  let asked = 0;
+  const gas = boot({
+    script: {
+      claude: () => {
+        asked += 1;
+        return asked === 1
+          ? json({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }, 529)
+          : claudeAnswer([rentEntry()]);
+      }
+    }
+  });
+  const card = dictate(gas);
+  assert.strictEqual(asked, 2);
+  assert.ok(card.text.includes('500 USD'));
+  assert.strictEqual(buttons(card).length, 2);
+});
+
+test('a reader still overloaded is reported as busy, in Uzbek, and nothing is drafted', () => {
+  let asked = 0;
+  const gas = boot({
+    script: {
+      claude: () => {
+        asked += 1;
+        return json({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }, 529);
+      }
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.strictEqual(asked, 2);
+  assert.ok(shown(gas).includes('Claude API hozir band (529)'));
+  assert.strictEqual(draftKeys(gas).length, 0);
+});
+
 test('the reader is asked again without a fallback when its model does not take one', () => {
   const seen = [];
   const gas = boot({
