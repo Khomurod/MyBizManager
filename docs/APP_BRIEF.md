@@ -263,8 +263,11 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   answered; the earlier one is dropped. In the settings card, a model name
   typed while a save is on its way is kept, not replaced by the saved one, and
   saves go one at a time (the button waits for the answer, the fields stay
-  editable), so an older answer cannot put back a superseded model. The
-  same flow exists in the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
+  editable), so an older answer cannot put back a superseded model. A
+  recording made while only the Claude key is in is answered by naming the
+  missing Gemini key and saying a typed note works meanwhile; with no Claude
+  key the dialog says voice entry is not set up. Both offer the way to the
+  settings card. The same flow exists in the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
   🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
   card: the two API keys, the two model names, "Tekshirish"), 🗄️ Tizim (backups,
@@ -389,7 +392,10 @@ included, so a card with a button never shows a shortened comment. Once the Clau
 configured, a **typed** message of two
 or more words (not a command, and only while no `/yangi` step is waiting for an
 answer) takes the same road without the speech step; before that, such text is
-ignored as it always was. Voice entry never touches the `/yangi` session.
+ignored as it always was. A voice message (or a spoken correction) that arrives
+while only the Claude key is in is answered by naming the missing Gemini key and
+saying a typed note works meanwhile, not by "hali sozlanmagan", which is kept
+for a missing Claude key (`voiceNotReadyMessage_`). Voice entry never touches the `/yangi` session.
 `Telegram_Debug_Log` keeps a command as typed and any other message text only
 as its length (`telegramLoggableText_`): free text is an amount, a comment or a
 whole dictated note, and the log is not a second, unconfirmed copy of the books.
@@ -1710,8 +1716,7 @@ and trigger rows on **2026-11-13** (Supabase edge logs and `system_config`):
 | Web sign-in | username + password, server-verified, 30-day signed session |
 | Store | **Supabase** since 2026-11-02 20:34 UTC (`Omad_Storage_Cutover_At`); project `mybizmanager`, region us-east-1. The spreadsheet holds the pre-move copy |
 | Edge function | **not live yet** (2026-11-16). Deployed to the test project `mybizmanager-staging` only, and verified there end to end by CI on synthetic data (`scripts/edge-staging.js`): reads 0.15–0.25 s, a write 0.35 s, sign-in 0.45 s as measured from a US runner, cold boot 25 ms, `pg_cron` → function every 5 minutes answering 200; on the live project the migrations `20261116120000_edge_shared_state.sql`, `20261116130000_edge_cron.sql`, `20261116140000_pg_net_schema.sql` and `20261116150000_lease_fencing.sql` are not applied, the settings are still in Script Properties, and every request goes to Apps Script. The rollout runbook is in `docs/DEPLOYMENT.md` |
-
-| Voice entry | **code only** (2026-11-29): neither API key is entered anywhere, so the "Ovoz bilan" button answers "hali sozlanmagan" and a voice message to the bot gets the same sentence. Not yet verified against the real services |
+| Voice entry | **live** since 2026-11-30 (PR #59, merged 07:48 UTC, deployed 07:53 UTC). The Claude key is entered and "Tekshirish" answered "Claude API ishlayapti" (2026-11-30), so typed notes work; the Gemini key is not entered yet, so a recording is answered by naming that key. Speech-to-text not yet verified against the real service |
 
 Account records and the session-signing secret are live Script Properties, not
 repository state, so this document does not claim whether a one-time password

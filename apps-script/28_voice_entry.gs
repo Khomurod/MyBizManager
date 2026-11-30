@@ -114,6 +114,13 @@ var VOICE_AUDIO_TYPES = {
 var VOICE_NOT_CONFIGURED_MESSAGE =
   "Ovozli kiritish hali sozlanmagan. Sozlamalar → Telegram → Ovozli kiritish bo'limida kalitlarni kiriting.";
 
+// Claude's key is in and Gemini's is not: typed notes already work, only a
+// recording cannot be heard. Said apart from the sentence above, which reads
+// as "nothing is set up" to an owner who has just entered the Claude key.
+var VOICE_STT_NOT_CONFIGURED_MESSAGE =
+  "Ovozni matnga aylantirish uchun Gemini kaliti kerak: uni Sozlamalar → Telegram → Ovozli kiritish " +
+  "bo'limida kiriting. Hozircha yozuvni matn bilan yozib yuborishingiz mumkin.";
+
 // What is known when the "heard once" claim cannot be read or taken: this
 // delivery started nothing. Whether an earlier delivery of the same message
 // already made a card is not known, so neither "nothing was saved" nor a bare
@@ -144,6 +151,13 @@ function voiceParseReady_() {
 
 function voiceSttReady_() {
   return !!voiceSetting_(VOICE_PROP_STT_KEY);
+}
+
+/** Why a note cannot be read now, or "" when it can: which key is missing. */
+function voiceNotReadyMessage_(hasAudio) {
+  if (!voiceParseReady_()) return VOICE_NOT_CONFIGURED_MESSAGE;
+  if (hasAudio && !voiceSttReady_()) return VOICE_STT_NOT_CONFIGURED_MESSAGE;
+  return "";
 }
 
 /** The last four characters: enough to tell two keys apart, useless to anyone else. */
@@ -730,8 +744,9 @@ function buildVoiceDraft_(doc, input) {
   var source = input || {};
   var hasAudio = !!source.audioBase64;
 
-  if (!voiceParseReady_() || (hasAudio && !voiceSttReady_())) {
-    return { status: "error", code: "voice_not_configured", message: VOICE_NOT_CONFIGURED_MESSAGE };
+  var notReady = voiceNotReadyMessage_(hasAudio);
+  if (notReady) {
+    return { status: "error", code: "voice_not_configured", message: notReady };
   }
   if (!isLedgerActive_(doc)) {
     return { status: "error", message: "Yangi tranzaksiya tizimi hali yoqilmagan. Avval ma'lumotlarni ko'chiring." };
@@ -1361,8 +1376,9 @@ function handleVoiceTelegramMessage_(message, chatId, fromId, doc, cache, source
   if (!voiceFirstDelivery_(cache, chatId, message)) return;
 
   var voice = source.voice;
-  if (!voiceParseReady_() || (voice && !voiceSttReady_())) {
-    sendTelegramMessage_(chatId, "⚠️ " + VOICE_NOT_CONFIGURED_MESSAGE);
+  var notReady = voiceNotReadyMessage_(!!voice);
+  if (notReady) {
+    sendTelegramMessage_(chatId, "⚠️ " + notReady);
     return;
   }
   if (voice && (Number(voice.duration) > VOICE_MAX_SECONDS ||
@@ -1485,7 +1501,7 @@ function handleVoiceCorrection_(message, chatId, fromId, doc, cache) {
 
   var voice = isVoiceTelegramMessage_(message) ? message.voice : null;
   if (voice && !voiceSttReady_()) {
-    sendTelegramMessage_(chatId, "⚠️ " + VOICE_NOT_CONFIGURED_MESSAGE);
+    sendTelegramMessage_(chatId, "⚠️ " + VOICE_STT_NOT_CONFIGURED_MESSAGE);
     return;
   }
   if (voice && (Number(voice.duration) > VOICE_MAX_SECONDS ||

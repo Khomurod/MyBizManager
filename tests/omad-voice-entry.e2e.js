@@ -651,6 +651,33 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
     }
   });
 
+  test('with only the Claude key, a recording names the missing Gemini key and typing still works', async () => {
+    const { page, context, backend, pageErrors } = await openAdmin({ properties: { VOICE_STT_API_KEY: '' } });
+    try {
+      await page.click('#tab-entry .voice-open-btn');
+      await page.click('#voiceRecordBtn');
+      await page.waitForFunction(() => /To'xtatish/.test(document.getElementById('voiceRecordLabel').textContent));
+      await page.waitForTimeout(800);
+      await page.click('#voiceRecordBtn');
+      await page.waitForSelector('#voiceError:not(.hidden)');
+
+      const said = await page.textContent('#voiceError');
+      assert.match(said, /Gemini kaliti kerak/);
+      assert.doesNotMatch(said, /hali sozlanmagan/);
+      assert.ok(await page.isVisible('#voiceSettingsLink'), 'the way to the settings is offered');
+      assert.strictEqual(backend.__heard.length, 0, 'nothing was sent to be heard');
+
+      // The dialog is still open on its first step: the same note, typed.
+      await page.fill('#voiceText', 'Alisherdan besh yuz dollar ijara oldim');
+      await page.click('#voiceTextBtn');
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+      assert.strictEqual(storedRows(backend).length, 0);
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('the settings card stores the keys and never shows them again', async () => {
     const { page, context, backend, pageErrors } = await openAdmin({ properties: { ANTHROPIC_API_KEY: '', VOICE_STT_API_KEY: '' } });
     try {

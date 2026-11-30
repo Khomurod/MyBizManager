@@ -1162,6 +1162,33 @@ test('without the keys the owner is told where to enter them, and nothing is cal
   assert.strictEqual(callsTo(gas, 'googleapis.com').length, 0);
 });
 
+test('with only the Claude key, a voice message is told the Gemini key is missing and that typing works', () => {
+  const gas = boot({ properties: { VOICE_STT_API_KEY: '' } });
+  gas.doPost(postEvent(voiceUpdate()));
+
+  const told = gas.__sentMessages.map(m => m.text).join('\n');
+  assert.ok(told.includes('Gemini kaliti kerak'), 'the missing key is named');
+  assert.ok(told.includes('matn bilan'), 'a typed note is offered meanwhile');
+  assert.ok(!told.includes('hali sozlanmagan'), 'not "nothing is set up": the Claude key is in');
+  assert.strictEqual(callsTo(gas, '/getFile').length, 0);
+  assert.strictEqual(callsTo(gas, 'googleapis.com').length, 0);
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 0);
+});
+
+test('with only the Claude key, a recording in the web app names the missing Gemini key', () => {
+  const gas = boot({ properties: { VOICE_STT_API_KEY: '' } });
+  const answer = post(gas, { action: 'voice_parse_entry', audio: { mime: 'audio/webm', data: 'AAAA' } });
+
+  assert.strictEqual(answer.status, 'error');
+  assert.strictEqual(answer.code, 'voice_not_configured', 'the dialog still offers the way to the settings');
+  assert.match(answer.message, /Gemini kaliti kerak/);
+  assert.strictEqual(callsTo(gas, 'googleapis.com').length, 0);
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 0);
+
+  // A typed note in the same dialog is read.
+  assert.strictEqual(post(gas, { action: 'voice_parse_entry', text: 'Alisherdan besh yuz dollar ijara oldim' }).status, 'success');
+});
+
 test('a voice message too long to be a note is refused before it is downloaded', () => {
   const gas = boot();
   gas.doPost(postEvent(voiceUpdate(OWNER_ID, {
@@ -1544,6 +1571,19 @@ test('a spoken reply to a card is heard, then read with the note', () => {
   assert.strictEqual(heardCount, 2);
   assert.ok(asked[1].includes('<correction>bankdan, naqd emas</correction>'));
   assert.ok(edits(gas).some(e => e.text.includes('500 USD</b> · Bank')));
+});
+
+test('with only the Claude key, a spoken correction names the missing Gemini key and leaves the card', () => {
+  const gas = boot({ properties: { VOICE_STT_API_KEY: '' }, script: { telegram: countingTelegram() } });
+  gas.doPost(postEvent(textUpdate('Alisherdan besh yuz dollar ijara oldim')));
+  const card = lastEdit(gas);
+  const editsBefore = edits(gas).length;
+  gas.doPost(postEvent(replyUpdate(card.message_id, '', true)));
+
+  assert.ok(gas.__sentMessages.some(m => m.text.includes('Gemini kaliti kerak')));
+  assert.strictEqual(edits(gas).length, editsBefore, 'the card is not redrawn');
+  assert.strictEqual(callsTo(gas, '/getFile').length, 0);
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 1, 'only the first reading');
 });
 
 test('a correction that arrives after the card was confirmed is not applied', () => {
