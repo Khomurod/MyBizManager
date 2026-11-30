@@ -317,7 +317,7 @@ Secrets and configuration that must never reach the browser.
 | `TELEGRAM_LAST_ERROR` | no | `{ action, message, at }` — redacted |
 | `ANTHROPIC_API_KEY` | **yes** | Voice entry: the Claude API key (`sk-ant-…`). Sent only as the `x-api-key` header |
 | `VOICE_STT_API_KEY` | **yes** | Voice entry: the Google Gemini API key. Sent only as the `x-goog-api-key` header |
-| `VOICE_PARSE_MODEL` / `VOICE_STT_MODEL` | no | Optional model names; absent means `claude-sonnet-5-5` / `gemini-3.8-flash`. A recording the chosen Gemini model is still too busy for after one retry goes to `gemini-3.5-flash`; the setting is not changed |
+| `VOICE_PARSE_MODEL` / `VOICE_STT_MODEL` | no | Optional model names; absent means `claude-sonnet-5-5` / `gemini-3.8-flash`. A named Gemini model goes in front of `VOICE_STT_MODELS`; which one a recording goes to first is `Voice_Stt_Health` in System_Config, set by the last recording that was heard and by the check three times a day. Saving a key or model clears it |
 
 ## API actions (`doPost`)
 
@@ -360,7 +360,7 @@ Café actions additionally accept the café roles described in the permissions s
 | `create_transaction_batch` / `create_transaction` / `correct_transaction` / `cancel_transaction` / `list_transactions` / `get_transaction` / `get_transaction_history` | **yes** | Append-only V2 ledger actions. New multi-line web entries use the batch action; edits deliberately keep the single-row correction/cancel path |
 | `create_transaction_bulk` | **yes** | Many business actions in one submission. Routed through `isLedgerAction_` like the batch action, so it inherits the same role list |
 | `voice_parse_entry` | **yes** | `{ text }` or `{ audio: { mime, data } }` (base64) → `{ transcript, entries, note, canConfirm }`; an entry may carry `debt` / `debtText` and `lookalike` / `lookalikeText` (what the ledger already says; `voiceWebDraft_` leaves out what the bot's drafts are rebuilt from). **Writes nothing**; the page saves a confirmed draft with `create_transaction_bulk`. Rate limited (`voice`, 20/min) |
-| `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The Claude key must look like `sk-ant-…`; the Gemini key only has to be 8–512 visible ASCII characters (what a header can carry) — Google issues several shapes, and "Tekshirish" is the judge. The test reads each provider's model description, which costs nothing |
+| `get_voice_settings` / `save_voice_settings` / `test_voice_settings` | **yes** | The two API keys and model names. A key is never returned (only "stored" and its last four characters); a blank field keeps the stored one. The Claude key must look like `sk-ant-…`; the Gemini key only has to be 8–512 visible ASCII characters (what a header can carry) — Google issues several shapes, and "Tekshirish" is the judge. The test reads Claude's model description, which costs nothing, and asks every Gemini model for one word (a fraction of a cent), which also shows a model too busy to answer; the first that answers becomes the one a recording goes to first |
 | `check_voice_save` | **yes** | `{ requestId: "wv_…" }` → `{ saved }`: whether the ledger holds rows of that web submission, read under the script lock. `saved: false` is final: the id is voided in the same step (`voidBulkRequest_`, a record in System_Config that both runtimes read), so the lost request is refused if it arrives later. Asked by the dialog after a save whose answer was lost. Not rate limited (it spends nothing outside) |
 | `get_tasks` (**POST only**) / `save_task` / `cancel_task` / `pause_routine` / `resume_routine` / `skip_occurrence` / `complete_occurrence` / `reopen_occurrence` | **yes** | The task board — reads included; see [TASKS.md](TASKS.md) |
 | `mini_home` / `mini_omad` / `mini_cafe` / `mini_tasks` | initData | Mini App reads — server-computed summaries |
@@ -711,7 +711,9 @@ reminder coming due now is enqueued and sent in the same tick — and then drain
 the queue. The scan is wrapped in a `try`, because this queue also carries the
 accounting reports and a fault on the task side must never stop a financial
 report going out. `processTaskSchedules` remains as a manual entry point;
-running both is safe by construction (see [TASKS.md](TASKS.md)).
+running both is safe by construction (see [TASKS.md](TASKS.md)). After the
+queue, `voiceCheckListenersIfDue_` asks the Gemini models for one word each
+when eight hours have passed (App Brief §9), in its own `try`.
 
 Job types: `omad_transaction_report`, `omad_transaction_delete_report`,
 `cafe_close_day_report`, and the task module's `task_notify`, `task_reminder`,

@@ -5039,7 +5039,15 @@ function runTimedJobs_() {
   } catch (error) {
     debugLog_(doc, "task_scheduler_trigger_failed", String(error));
   }
-  return processPendingJobs_(doc, JOB_QUEUE_MANUAL_BATCH);
+  var result = processPendingJobs_(doc, JOB_QUEUE_MANUAL_BATCH);
+  // Voice entry's three-times-a-day check of the Gemini models: after the
+  // reports, so a slow model never holds one up, and never able to stop them.
+  try {
+    voiceCheckListenersIfDue_(doc, Date.now());
+  } catch (voiceError) {
+    debugLog_(doc, "voice_stt_check_failed", redactSecrets_(String(voiceError)).slice(0, 200));
+  }
+  return result;
 }
 
 function buildJobQueueStatus_(doc) {
@@ -19260,11 +19268,18 @@ var VOICE_PARSE_DEFAULT_MODEL = "claude-sonnet-5-5";
 /** The model that hears the audio, unless Sozlamalar names another. */
 var VOICE_STT_DEFAULT_MODEL = "gemini-3.8-flash";
 /**
- * Asked for one recording when the chosen model stays overloaded (Google's
- * 503 "high demand" on gemini-3.8-flash, November 2026): Google's stable Flash,
- * on capacity of its own. The setting is not changed.
+ * Every model that may hear a recording, in order of preference; a model
+ * named in Sozlamalar goes in front. gemini-3.8-flash often answered 503 "high
+ * demand" in November 2026 (paid users reported it too), so Google's stable
+ * Flash and Flash-Lite models stand behind it, each on capacity of its own.
+ * A name Google does not know is found by the check and skipped.
  */
-var VOICE_STT_FALLBACK_MODEL = "gemini-3.5-flash";
+var VOICE_STT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+/** System_Config: the model asked first, and what the last check found. Never a key. */
+var VOICE_STT_HEALTH_KEY = "Voice_Stt_Health";
+/** The timed jobs ask every model for one word this often: three times a day. */
+var VOICE_STT_CHECK_EVERY_MS = 8 * 60 * 60 * 1000;
+var VOICE_STT_CHECK_PROMPT = "Reply with the single word: OK";
 /** The pause before a busy service is asked once more. The Edge runtime has no sleep and asks at once. */
 var VOICE_BUSY_PAUSE_MS = 1500;
 
@@ -19397,6 +19412,8 @@ function voiceKeyTail_(value) {
 function voiceSettingsView_() {
   var anthropicKey = voiceSetting_(VOICE_PROP_ANTHROPIC_KEY);
   var sttKey = voiceSetting_(VOICE_PROP_STT_KEY);
+  var health = {};
+  try { health = voiceSttHealth_(appDoc_()); } catch (healthError) { health = {}; }
   return {
     anthropicConfigured: !!anthropicKey,
     anthropicKeyTail: voiceKeyTail_(anthropicKey),
@@ -19404,6 +19421,9 @@ function voiceSettingsView_() {
     sttKeyTail: voiceKeyTail_(sttKey),
     sttModel: voiceSttModel_(),
     sttModelIsDefault: !voiceSetting_(VOICE_PROP_STT_MODEL),
+    // Which model a recording goes to first, and when the models were last asked.
+    sttActiveModel: health.active || "",
+    sttCheckedAt: Number(health.checkedAt) || null,
     parseModel: voiceParseModel_(),
     parseModelIsDefault: !voiceSetting_(VOICE_PROP_PARSE_MODEL),
     textReady: !!anthropicKey,
@@ -19468,6 +19488,12 @@ function saveVoiceSettings_(payload) {
   if (hasParseModel) {
     setTelegramSetting_(VOICE_PROP_PARSE_MODEL, parseModel === VOICE_PARSE_DEFAULT_MODEL ? "" : parseModel);
     updated.push("parseModel");
+  }
+
+  // A new key or a newly chosen model starts the order afresh: the chosen
+  // model is asked first, and the next five-minute tick checks them all.
+  if (input.clearSttKey === true || sttKey || hasModel) {
+    try { voiceSaveSttHealth_(appDoc_(), {}); } catch (healthError) {}
   }
 
   // Field names only, as for the Telegram settings: never a value.
@@ -19544,8 +19570,10 @@ function voiceAnthropicHeaders_(withFallback) {
 }
 
 /**
- * "Tekshirish": asks each service whether it knows the key and the model.
- * Reading a model's description costs nothing, which a test parse would.
+ * "Tekshirish": asks Claude whether it knows the key and the model (reading a
+ * model's description costs nothing, which a test parse would), and asks every
+ * Gemini model for one word, which also says whether it is too busy to answer
+ * now; the first that answers becomes the one a recording goes to first.
  */
 function testVoiceSettings_() {
   var result = { status: "success", anthropic: null, stt: null, settings: voiceSettingsView_() };
@@ -19565,15 +19593,27 @@ function testVoiceSettings_() {
   if (!voiceSttReady_()) {
     result.stt = { ok: false, message: "Gemini API kaliti kiritilmagan." };
   } else {
-    var model = voiceSttModel_();
-    var gemini = voiceFetch_(VOICE_GEMINI_URL + "models/" + encodeURIComponent(model), {
-      method: "get", headers: { "x-goog-api-key": voiceSetting_(VOICE_PROP_STT_KEY) }
-    });
-    result.stt = gemini.code === 200
-      ? { ok: true, message: "Gemini API ishlayapti (" + model + ")." }
-      : { ok: false, message: voiceApiError_("Gemini API", gemini) };
+    var checked = voiceCheckListeners_(appDoc_(), Date.now());
+    var lines = [];
+    var answered = false;
+    var keyRefused = false;
+    for (var i = 0; i < checked.results.length; i++) {
+      var code = checked.results[i].code;
+      if (code === 200) answered = true;
+      if (code === 401 || code === 403) keyRefused = true;
+      lines.push(voiceSttResultText_(checked.results[i]));
+    }
+    result.stt = answered
+      ? { ok: true, message: "Gemini API ishlayapti, asosiy model: " + checked.active + ". " + lines.join("; ") + "." }
+      : {
+        ok: false,
+        message: (keyRefused ? "Gemini API kalitni qabul qilmadi. Sozlamalarda kalitni tekshiring. "
+          : "Gemini API hozir hech bir modelda javob bermadi. Bir-ikki daqiqadan keyin qayta tekshiring. ") +
+          lines.join("; ") + "."
+      };
   }
 
+  result.settings = voiceSettingsView_();
   return result;
 }
 
@@ -19629,10 +19669,67 @@ function voiceGeminiText_(body) {
 /**
  * Audio -> the words that were said. `{ ok, text }` or `{ ok: false, message }`.
  */
-function voiceTranscribe_(audioBase64, mime, context) {
-  var type = voiceAudioType_(mime);
-  if (!type) return { ok: false, message: "Bu audio formati qo'llab-quvvatlanmaydi: " + String(mime || "").slice(0, 60) };
+// ------------------------------------------------- which model hears it
 
+/** The models in order of preference: the one named in Sozlamalar, then the list. */
+function voiceSttPreference_() {
+  var list = [];
+  var chosen = voiceSetting_(VOICE_PROP_STT_MODEL);
+  if (chosen) list.push(chosen);
+  for (var i = 0; i < VOICE_STT_MODELS.length; i++) {
+    if (list.indexOf(VOICE_STT_MODELS[i]) === -1) list.push(VOICE_STT_MODELS[i]);
+  }
+  return list;
+}
+
+function voiceSttHealth_(doc) {
+  if (!doc) return {};
+  var stored = null;
+  try {
+    stored = safeParseJSON_(getConfig(doc.getSheetByName("System_Config"), VOICE_STT_HEALTH_KEY), null);
+  } catch (readError) {
+    stored = null;
+  }
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+}
+
+/** Advisory: losing this write costs one slow request later, never a wrong one. */
+function voiceSaveSttHealth_(doc, health) {
+  if (!doc) return false;
+  try {
+    setConfig(doc.getSheetByName("System_Config"), VOICE_STT_HEALTH_KEY, JSON.stringify(health));
+    return true;
+  } catch (writeError) {
+    return false;
+  }
+}
+
+/**
+ * The order a recording is offered in: the model that answered last first,
+ * then the rest by preference, leaving out any the last check did not find.
+ */
+function voiceSttOrder_(health) {
+  var preferred = voiceSttPreference_();
+  var missing = {};
+  var results = health && Array.isArray(health.results) ? health.results : [];
+  for (var i = 0; i < results.length; i++) {
+    if (results[i] && results[i].code === 404) missing[results[i].model] = true;
+  }
+  var order = [];
+  if (health && health.active && preferred.indexOf(health.active) !== -1) order.push(health.active);
+  for (var j = 0; j < preferred.length; j++) {
+    if (order.indexOf(preferred[j]) === -1 && !missing[preferred[j]]) order.push(preferred[j]);
+  }
+  return order.length ? order : preferred.slice(0, 1);
+}
+
+/** A failure no other model would avoid: the key itself, or no way to reach Google at all. */
+function voiceSttStopsHere_(answer) {
+  return !answer || !!answer.unreachable || !answer.code || answer.code === 401 || answer.code === 403;
+}
+
+/** One request to one model. `store: false`: what is sent is not kept by the service. */
+function voiceGeminiAsk_(model, input) {
   var send = function (body) {
     return voiceFetch_(VOICE_GEMINI_URL + "interactions", {
       method: "post",
@@ -19641,40 +19738,132 @@ function voiceTranscribe_(audioBase64, mime, context) {
       payload: JSON.stringify(body)
     });
   };
+  var first = send({ model: model, input: input, store: false, generation_config: { thinking_level: "low" } });
+  if (first.code !== 400) return first;
+  // A model that does not take the thinking setting refuses the whole
+  // request, so it is asked again without it. `store: false` is not a
+  // setting to drop: a recording is never sent in a form the service keeps.
+  var plain = send({ model: model, input: input, store: false });
+  return plain.code === 200 || voiceServiceBusy_(plain) ? plain : first;
+}
+
+/**
+ * Offers `input` to the models in order until one answers. A model that is
+ * busy, out of quota, unknown or refuses the request hands it to the next;
+ * a refused key or an unreachable service ends the round, since every model
+ * would say the same. When every model failed and one was busy, the first is
+ * asked once more after a pause. The model that answered is remembered and
+ * asked first next time.
+ */
+function voiceAskListeners_(doc, input) {
+  var health = voiceSttHealth_(doc);
+  var order = voiceSttOrder_(health);
+  var reported = null;
+  var stopped = false;
+  var anyBusy = false;
+  for (var i = 0; i < order.length; i++) {
+    var answer = voiceGeminiAsk_(order[i], input);
+    if (answer.code === 200) return voiceHeardBy_(doc, health, order[i], answer);
+    if (voiceServiceBusy_(answer)) anyBusy = true;
+    // What is reported is the first real failure: an unknown model says
+    // nothing about why the others could not answer.
+    if (!reported || (reported.code === 404 && answer.code !== 404)) reported = answer;
+    if (voiceSttStopsHere_(answer)) {
+      stopped = true;
+      break;
+    }
+  }
+  if (!stopped && anyBusy) {
+    voiceBusyPause_();
+    var again = voiceGeminiAsk_(order[0], input);
+    if (again.code === 200) return voiceHeardBy_(doc, health, order[0], again);
+  }
+  var message = voiceApiError_("Gemini API", reported);
+  if (!stopped && order.length > 1) message += " Ro'yxatdagi barcha Gemini modellari sinab ko'rildi.";
+  return { ok: false, message: message };
+}
+
+function voiceHeardBy_(doc, health, model, answer) {
+  if (model !== health.active) {
+    var next = {};
+    for (var name in health) {
+      if (Object.prototype.hasOwnProperty.call(health, name)) next[name] = health[name];
+    }
+    next.active = model;
+    next.activeSince = Date.now();
+    next.activeBy = "request";
+    voiceSaveSttHealth_(doc, next);
+  }
+  return { ok: true, answer: answer, model: model };
+}
+
+/** One word from one model: enough to tell whether it answers now, and how fast. */
+function voiceSttProbe_(model) {
+  return voiceGeminiAsk_(model, [{ type: "text", text: VOICE_STT_CHECK_PROMPT }]);
+}
+
+/**
+ * Asks every model for one word and makes the first that answers, by
+ * preference, the one asked first. "Tekshirish" runs it at once; the timed
+ * jobs run it three times a day, so a model that recovers is used again.
+ * When none answers, the model asked first stays as it was.
+ */
+function voiceCheckListeners_(doc, now) {
+  var health = voiceSttHealth_(doc);
+  var models = voiceSttPreference_();
+  var results = [];
+  var first = "";
+  for (var i = 0; i < models.length; i++) {
+    var started = Date.now();
+    var answer = voiceSttProbe_(models[i]);
+    results.push({ model: models[i], code: Number(answer.code) || 0, ms: Math.max(0, Date.now() - started) });
+    if (answer.code === 200 && !first) first = models[i];
+    if (voiceSttStopsHere_(answer)) break;
+  }
+  var next = {
+    active: first || health.active || "",
+    activeSince: first && first !== health.active ? now : (health.activeSince || null),
+    activeBy: first && first !== health.active ? "check" : (health.activeBy || ""),
+    checkedAt: now,
+    results: results
+  };
+  voiceSaveSttHealth_(doc, next);
+  return next;
+}
+
+/** Run by the timed jobs every five minutes; checks when eight hours have passed. */
+function voiceCheckListenersIfDue_(doc, now) {
+  if (!voiceSttReady_()) return null;
+  var last = Number(voiceSttHealth_(doc).checkedAt) || 0;
+  if (last && now >= last && now - last < VOICE_STT_CHECK_EVERY_MS) return null;
+  return voiceCheckListeners_(doc, now);
+}
+
+/** One model's line in "Tekshirish", in Uzbek. */
+function voiceSttResultText_(result) {
+  var code = Number(result && result.code) || 0;
+  var what;
+  if (code === 200) what = "javob berdi (" + (Math.round((Number(result.ms) || 0) / 100) / 10) + " s)";
+  else if (code === 404) what = "topilmadi (404)";
+  else if (code === 429) what = "limit (429)";
+  else if (code === 401 || code === 403) what = "kalit qabul qilinmadi (" + code + ")";
+  else if (voiceServiceBusy_({ code: code })) what = "band (" + code + ")";
+  else if (!code) what = "bog'lanib bo'lmadi";
+  else what = "xato (" + code + ")";
+  return result.model + ": " + what;
+}
+
+function voiceTranscribe_(audioBase64, mime, context, doc) {
+  var type = voiceAudioType_(mime);
+  if (!type) return { ok: false, message: "Bu audio formati qo'llab-quvvatlanmaydi: " + String(mime || "").slice(0, 60) };
+
   var input = [
     { type: "text", text: voiceTranscribePrompt_(context) },
     { type: "audio", data: audioBase64, mime_type: type }
   ];
-
-  // `store: false`: a recording of the owner talking about money is not kept
-  // by the service for later retrieval.
-  var ask = function (model) {
-    var first = send({
-      model: model, input: input, store: false,
-      generation_config: { thinking_level: "low" }
-    });
-    if (first.code !== 400) return first;
-    // A model that does not take the thinking setting refuses the whole
-    // request, so it is asked again without it. `store: false` is not a
-    // setting to drop: a recording is never sent in a form the service keeps.
-    var plain = send({ model: model, input: input, store: false });
-    return plain.code === 200 || voiceServiceBusy_(plain) ? plain : first;
-  };
-
-  // A busy model is asked once more after a pause; if it is still busy, the
-  // stable model hears this one recording. Its own failure is not reported in
-  // place of the busy answer, which is the one that says what happened.
-  var model = voiceSttModel_();
-  var answer = ask(model);
-  if (voiceServiceBusy_(answer)) {
-    voiceBusyPause_();
-    answer = ask(model);
-  }
-  if (voiceServiceBusy_(answer) && model !== VOICE_STT_FALLBACK_MODEL) {
-    var spare = ask(VOICE_STT_FALLBACK_MODEL);
-    if (spare.code === 200) answer = spare;
-  }
-  if (answer.code !== 200) return { ok: false, message: voiceApiError_("Gemini API", answer) };
+  var heard = voiceAskListeners_(doc, input);
+  if (!heard.ok) return heard;
+  var answer = heard.answer;
 
   var text = voiceGeminiText_(answer.body);
   if (!text) return { ok: false, message: "Ovozdan so'z aniqlanmadi. Yaqinroqdan, aniqroq aytib ko'ring." };
@@ -20029,7 +20218,7 @@ function buildVoiceDraft_(doc, input) {
       return { status: "error", message: "Ovozli xabar juda uzun. Qisqaroq qilib yuboring." };
     }
     if (!/^[A-Za-z0-9+\/=_\-]+$/.test(audio)) return { status: "error", message: "Audio noto'g'ri yuborildi." };
-    var heard = voiceTranscribe_(audio, source.mime, context);
+    var heard = voiceTranscribe_(audio, source.mime, context, doc);
     if (!heard.ok) return { status: "error", message: heard.message };
     transcript = heard.text;
   } else {
@@ -20792,7 +20981,7 @@ function handleVoiceCorrection_(message, chatId, fromId, doc, cache) {
     var context = voiceContext_(doc, draft.asOf);
     var correction;
     if (voice) {
-      var heard = voiceTranscribe_(voiceDownloadTelegramFile_(voice.file_id), voice.mime_type || "audio/ogg", context);
+      var heard = voiceTranscribe_(voiceDownloadTelegramFile_(voice.file_id), voice.mime_type || "audio/ogg", context, doc);
       if (!heard.ok) return failed(heard.message);
       correction = heard.text;
     } else {

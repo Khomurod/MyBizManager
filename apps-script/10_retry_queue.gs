@@ -388,7 +388,15 @@ function runTimedJobs_() {
   } catch (error) {
     debugLog_(doc, "task_scheduler_trigger_failed", String(error));
   }
-  return processPendingJobs_(doc, JOB_QUEUE_MANUAL_BATCH);
+  var result = processPendingJobs_(doc, JOB_QUEUE_MANUAL_BATCH);
+  // Voice entry's three-times-a-day check of the Gemini models: after the
+  // reports, so a slow model never holds one up, and never able to stop them.
+  try {
+    voiceCheckListenersIfDue_(doc, Date.now());
+  } catch (voiceError) {
+    debugLog_(doc, "voice_stt_check_failed", redactSecrets_(String(voiceError)).slice(0, 200));
+  }
+  return result;
 }
 
 function buildJobQueueStatus_(doc) {

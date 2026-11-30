@@ -96,7 +96,9 @@ function bootBackend(options = {}) {
     fetch: (url, params) => {
       if (url.indexOf('generativelanguage.googleapis.com') !== -1) {
         if (params.method === 'get') return json({ name: 'models/gemini-3.8-flash' });
-        heard.push(JSON.parse(params.payload).input.find(part => part.type === 'audio'));
+        // "Tekshirish" asks each model for one word, with no recording in it.
+        const audio = JSON.parse(params.payload).input.find(part => part.type === 'audio');
+        if (audio) heard.push(audio);
         return json({ status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: script.transcript }] }] });
       }
       if (url.indexOf('api.anthropic.com') !== -1) {
@@ -697,9 +699,11 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       const html = await page.content();
       assert.ok(!html.includes(ANTHROPIC_KEY) && !html.includes(GEMINI_KEY));
 
+      assert.match(await page.textContent('#voiceSttActiveStatus'), /Hali tekshirilmagan/);
       await page.click('#voiceSettingsTestBtn');
       await page.waitForFunction(() => /Claude API ishlayapti/.test(document.getElementById('voiceSettingsMessage').textContent));
-      assert.match(await page.textContent('#voiceSettingsMessage'), /Gemini API ishlayapti/);
+      assert.match(await page.textContent('#voiceSettingsMessage'), /Gemini API ishlayapti, asosiy model: gemini-3\.8-flash/);
+      assert.match(await page.textContent('#voiceSttActiveStatus'), /^gemini-3\.8-flash \(tekshirildi: \d\d\.\d\d \d\d:\d\d\)$/);
       assert.deepStrictEqual(pageErrors, []);
     } finally {
       await context.close();

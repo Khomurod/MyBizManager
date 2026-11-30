@@ -270,7 +270,8 @@ The Edge function (`supabase/functions/api/`, TypeScript/modern JS, not ES5):
   settings card. The same flow exists in the bot (below). Rules: [§11.22](#11-decisions-that-must-be-preserved).
 - **Sozlamalar** — five sections: 💱 Kurslar (rates), 🏢 Ijarachilar (tenants),
   🧾 Rejali Chiqim (planned expenses), 📨 Telegram (and the "Ovozli kiritish (AI)"
-  card: the two API keys, the two model names, "Tekshirish"), 🗄️ Tizim (backups,
+  card: the two API keys, the two model names, the Gemini model a recording
+  goes to first and when the models were last checked, "Tekshirish"), 🗄️ Tizim (backups,
   migration, job queue, health, Mini App setup, data repairs).
 
 ### Café
@@ -934,7 +935,7 @@ Either way the code never acts on a claim it could not see or keep.
 | **Google Apps Script** web app `/exec` | the entire backend; one deployment id, never recreated |
 | **Telegram Bot API** | `/yangi` entry, task cards and reminders, group reports, the Mini App menu button and its `initData` signature |
 | **Claude API** (`api.anthropic.com/v1/messages`, model `claude-sonnet-5-5` unless `VOICE_PARSE_MODEL` names another; the owner's own API key) | voice entry: turns a transcript into entries, answering in a fixed JSON schema. Given no tools — it can suggest, never write. About half a US cent per note |
-| **Google Gemini API** (`generativelanguage.googleapis.com/v1beta/interactions`, model `gemini-3.8-flash` unless `VOICE_STT_MODEL` names another, `gemini-3.5-flash` for a recording the chosen model is too busy to hear; the owner's own key from Google AI Studio) | voice entry: speech-to-text for Uzbek/Russian mixed speech. The recording is sent with `store: false`. Not needed for typed notes. In November 2026 `gemini-3.8-flash` often answers 503 "high demand" (also reported by paid users on Google's forum), hence the retry and the stable fallback (§11.22) |
+| **Google Gemini API** (`generativelanguage.googleapis.com/v1beta/interactions`; models `gemini-3.8-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` in that order, behind one named in `VOICE_STT_MODEL`; the owner's own key from Google AI Studio) | voice entry: speech-to-text for Uzbek/Russian mixed speech. The recording is sent with `store: false`. Not needed for typed notes. In November 2026 `gemini-3.8-flash` often answers 503 "high demand" (also reported by paid users on Google's forum), hence the model list, the remembered model and the check three times a day (§9, §11.22). The list's names come from Google's models and deprecations pages (30.11.2026; the two pages disagree on which Flash-Lite is current, so both are listed); a name Google does not know is skipped |
 | **Cloudflare Pages** (`mybizmanager.pages.dev`) | serves the static frontend from `main`, no build step; serves `/mini` and `/tasks` as clean paths with no config |
 | **Supabase Edge Functions** (function `api`, same project, pinned to us-east-1 by `?forceFunctionRegion=us-east-1`; test project `mybizmanager-staging`, `uzpfgnjxvmrzwvocuiaf`) | the front door for every request from the pages; answers what `EDGE_NATIVE_ACTIONS` allows and forwards the rest to Apps Script |
 | **pg_cron + pg_net** (in the database, `20261116130000_edge_cron.sql`) | call the Edge function every 5 minutes (the timed jobs) and nightly (the Drive copy) |
@@ -971,6 +972,15 @@ composes the message from data it already stored.
   `jobs` out of the list hands them back with the trigger still in place.
   While `app_properties` cannot be read, either job call answers `503`
   (`settings unreadable`) and does nothing; the next tick tries again.
+  After the queue, the same cycle runs voice entry's **check of the Gemini
+  models** when eight hours have passed since the last one (three times a
+  day, only while a Gemini key is stored): each model in order is asked for
+  one word, and the first that answers becomes the one a recording goes to
+  first (`Voice_Stt_Health` in System_Config: the model, when and by what it
+  was chosen, and each model's answer code and time). A model that recovers
+  is used again from the next check on. The check is wrapped in its own
+  `try`, after the reports, so it can neither delay nor stop one.
+  "Tekshirish" runs the same check at once.
 - **The nightly copy into Google Drive** (`27_database_backup.gs`): pg_cron at
   22:00 UTC (03:00 Tashkent) calls the Edge function (`?job=db-backup`), which
   passes it to Apps Script as `run_database_backup` with the cron secret
@@ -1326,15 +1336,23 @@ composes the message from data it already stored.
     by its position in the list stored *with the draft*, not in the tenant
     list, which can change while a card waits; (h) what the ledger already
     says (the month's debt, a look-alike row) is shown as information and
-    never blocks or changes an entry. Neither service writes, so a call is
-    asked again only when it answered "busy" (500, 502, 503, 504, 529): once
-    more after a 1.5 s pause (at once on the Edge runtime, which has no
-    sleep), and a Gemini model still busy hands that one recording to
-    `gemini-3.5-flash` (`VOICE_STT_FALLBACK_MODEL`) without changing the
-    setting. A refused key, a quota or a bad request is reported at once. A
-    service still busy is reported in Uzbek ("hozir band"), not in its own
-    English, and if the stable model fails too, the busy answer is the one
-    shown. The two keys are write-only
+    never blocks or changes an entry. Neither service writes, so asking
+    again is harmless. A recording is offered to the Gemini models in order
+    (`VOICE_STT_MODELS`: `gemini-3.8-flash`, `gemini-3.5-flash`,
+    `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, behind a model named in
+    Sozlamalar), starting with the one that answered last
+    (`Voice_Stt_Health.active` in System_Config) and leaving out any the last
+    check did not find (404). A model that is busy, out of quota, unknown or
+    refuses the request hands it to the next at once; a refused key or an
+    unreachable service ends the round, since every model would say the same.
+    When all fail and one was busy, the first is asked once more after a
+    1.5 s pause (at once on the Edge runtime, which has no sleep). The model
+    that answered is remembered and asked first next time. Claude gets one
+    retry after the pause for 529/503. A service still busy is reported in
+    Uzbek ("hozir band"), not in its own English; a model Google does not
+    know never hides that the others were busy. The setting is never
+    rewritten by any of this; saving a new Gemini key or model clears
+    `Voice_Stt_Health`, so the chosen model goes first again. The two keys are write-only
     settings, redacted from every log line by value and by shape
     (`redactSecrets_`), and travel only in request headers, never in a URL.
     `tests/voice-entry.test.js` and `tests/omad-voice-entry.e2e.js` pin all
@@ -1724,7 +1742,7 @@ and trigger rows on **2026-11-13** (Supabase edge logs and `system_config`):
 | Web sign-in | username + password, server-verified, 30-day signed session |
 | Store | **Supabase** since 2026-11-02 20:34 UTC (`Omad_Storage_Cutover_At`); project `mybizmanager`, region us-east-1. The spreadsheet holds the pre-move copy |
 | Edge function | **not live yet** (2026-11-16). Deployed to the test project `mybizmanager-staging` only, and verified there end to end by CI on synthetic data (`scripts/edge-staging.js`): reads 0.15–0.25 s, a write 0.35 s, sign-in 0.45 s as measured from a US runner, cold boot 25 ms, `pg_cron` → function every 5 minutes answering 200; on the live project the migrations `20261116120000_edge_shared_state.sql`, `20261116130000_edge_cron.sql`, `20261116140000_pg_net_schema.sql` and `20261116150000_lease_fencing.sql` are not applied, the settings are still in Script Properties, and every request goes to Apps Script. The rollout runbook is in `docs/DEPLOYMENT.md` |
-| Voice entry | **live** since 2026-11-30 (PR #59, merged 07:48 UTC, deployed 07:53 UTC). Both keys are entered: "Tekshirish" answered "Claude API ishlayapti" (2026-11-30), and the first real voice message (11:34 UTC) reached Gemini, which answered 503 "high demand" for `gemini-3.8-flash`. A recording has not yet been heard end to end |
+| Voice entry | **live** since 2026-11-30 (PR #59, merged 07:48 UTC, deployed 07:53 UTC). Both keys are entered: "Tekshirish" answered "Claude API ishlayapti" (2026-11-30), and the first real voice message (11:34 UTC) reached Gemini, which answered 503 "high demand" for `gemini-3.8-flash`; the owner reports `gemini-3.5-flash`, set by hand, gave the same. A recording has not yet been heard end to end |
 
 Account records and the session-signing secret are live Script Properties, not
 repository state, so this document does not claim whether a one-time password

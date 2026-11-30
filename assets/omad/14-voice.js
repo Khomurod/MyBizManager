@@ -632,11 +632,37 @@ function renderVoiceKeyStatus(id, configured, tail) {
     element.className = configured ? 'text-right font-semibold text-emerald-700' : 'text-right font-semibold text-red-600';
 }
 
+/** "30.11 16:40", in this device's time: when the Gemini models were last asked. */
+function formatVoiceCheckTime(ms) {
+    const d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return '';
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Which Gemini model a recording goes to first, as the last check or recording found. */
+function renderVoiceActiveModel(s) {
+    const element = voiceEl('voiceSttActiveStatus');
+    if (!element) return;
+    const when = s.sttCheckedAt ? formatVoiceCheckTime(s.sttCheckedAt) : '';
+    if (s.sttActiveModel) {
+        element.textContent = s.sttActiveModel + (when ? ` (tekshirildi: ${when})` : '');
+        element.className = 'text-right font-semibold text-emerald-700';
+    } else if (when) {
+        element.textContent = `Hech biri javob bermadi (tekshirildi: ${when})`;
+        element.className = 'text-right font-semibold text-amber-600';
+    } else {
+        element.textContent = s.sttConfigured ? 'Hali tekshirilmagan' : '—';
+        element.className = 'text-right font-semibold text-slate-500';
+    }
+}
+
 /** Shows whether each key is stored. A key itself never comes back from the server. */
 function renderVoiceSettings(settings) {
     const s = settings || {};
     renderVoiceKeyStatus('voiceAnthropicStatus', !!s.anthropicConfigured, s.anthropicKeyTail);
     renderVoiceKeyStatus('voiceSttStatus', !!s.sttConfigured, s.sttKeyTail);
+    renderVoiceActiveModel(s);
 
     const ready = voiceEl('voiceReadyStatus');
     if (ready) {
