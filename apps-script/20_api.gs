@@ -133,6 +133,13 @@ function doPost(e) {
       return jsonOutput_(setUserPasswordAction_(payload));
     }
 
+    // ---- Voice entry (28_voice_entry.gs): omad_admin -----------------------
+    // A dictated note comes back as a draft. Nothing here writes a row; the
+    // page saves a confirmed draft through create_transaction_bulk.
+    if (isVoiceAction_(action)) {
+      return voiceAction_(action, payload, doc);
+    }
+
     // ---- Authenticated reads ----------------------------------------------
     // The financial ledger, the tenant list and the whole café state are the
     // business's private data, and the two reads are gated differently: a café

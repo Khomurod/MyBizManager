@@ -262,6 +262,41 @@ Hisobot guruhi faqat hisobot oladi — guruh ichida yozilgan har qanday xabar
 
 ---
 
+## Ovozli kiritish (ovozli xabar orqali tranzaksiya)
+
+Botga shaxsiy chatda **ovozli xabar** yuboring — o'zbekcha, ruscha yoki
+aralash: «Alisherdan noyabr uchun besh yuz dollar ijara oldim». Bot eshitgan
+matnni va tushungan yozuvni (tur, ijarachi, summa, valyuta, naqd/bank, oy,
+izoh) kartochka qilib ko'rsatadi. **«✅ Tasdiqlash» bosilmaguncha hech narsa
+saqlanmaydi**; «❌ Bekor qilish» qoralamani o'chiradi. Tasdiqlangach guruhga
+odatdagi hisobot yuboriladi. Bitta xabarda bir nechta to'lovni aytish mumkin.
+Xuddi shu narsa veb-ilovada «Ovoz bilan» tugmasi orqali ishlaydi.
+
+Ijarachi ro'yxatda topilmasa yoki summa aniq eshitilmasa, kartochka tugmasiz
+keladi va nima noto'g'ri ekanini aytadi — qayta ayting yoki `/yangi` orqali
+kiriting. Kartochka 6 soat amal qiladi.
+
+### Sozlash
+
+Sozlamalar → 📨 Telegram → **Ovozli kiritish (AI)**:
+
+1. **Claude API kaliti** — [console.anthropic.com](https://console.anthropic.com)
+   → API Keys → Create Key (`sk-ant-...`). Matnni yozuvga aylantiradi.
+2. **Gemini API kaliti** — [aistudio.google.com](https://aistudio.google.com)
+   → Get API key. Ovozni matnga aylantiradi. Bu kalitsiz faqat yozma matn
+   ishlaydi.
+3. **Saqlash**, keyin **Tekshirish** — ikkala xizmat kalitni qabul qilganini
+   ko'rsatadi (pul sarflamaydi).
+
+Kalitlar bot tokeni kabi saqlanadi: faqat serverda, hech qachon qayta
+ko'rsatilmaydi (faqat oxirgi 4 belgisi). Kalitni chatga, kodga yoki
+repozitoriyga yozmang. Model nomlarini odatda o'zgartirish shart emas.
+
+Ruxsat `/yangi` bilan bir xil: faqat shaxsiy chat va faqat
+`TELEGRAM_AUTHORIZED_USER_ID`. Guruhdagi ovozli xabarlar e'tiborga olinmaydi.
+
+---
+
 ## Mini App (Telegram ichidagi ilova)
 
 Mini App faqat **`TELEGRAM_AUTHORIZED_USER_ID`** dagi foydalanuvchi uchun

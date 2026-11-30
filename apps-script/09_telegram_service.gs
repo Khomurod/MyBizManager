@@ -218,6 +218,14 @@ function extractTelegramFromId_(update) {
   return "";
 }
 
+/** What the debug log keeps of a message's text: a command whole, the rest as a length. */
+function telegramLoggableText_(text) {
+  var value = String(text === undefined || text === null ? "" : text);
+  if (!value) return "";
+  if (value.charAt(0) === "/") return value.slice(0, 60);
+  return "[" + value.length + " belgi]";
+}
+
 function handleOmadTelegramUpdate_(update, doc, configSheet) {
   var callback = update.callback_query;
   var message = update.message;
@@ -227,11 +235,15 @@ function handleOmadTelegramUpdate_(update, doc, configSheet) {
   var cache = CacheService.getScriptCache();
   // Session key is bound to the authorized user, not just the chat.
   var key = "yangi_" + fromId;
-  debugLog_(doc, "telegram_update_received", JSON.stringify({ chatId: chatId, fromId: fromId, chatType: chatType, text: message && message.text, callback: callback && callback.data }));
+  // A command is logged as typed; anything else only by its length. Free text
+  // is an amount, a comment or -- since voice entry -- a whole dictated note,
+  // and the debug log is not a second, unconfirmed copy of the books.
+  var loggedText = telegramLoggableText_(message && message.text);
+  debugLog_(doc, "telegram_update_received", JSON.stringify({ chatId: chatId, fromId: fromId, chatType: chatType, text: loggedText, callback: callback && callback.data }));
 
   // The reporting group receives reports only - never accepts transaction entry.
   if (chatType !== "private") {
-    debugLog_(doc, "telegram_non_private_ignored", JSON.stringify({ chatId: chatId, chatType: chatType, text: message && message.text, callback: callback && callback.data }));
+    debugLog_(doc, "telegram_non_private_ignored", JSON.stringify({ chatId: chatId, chatType: chatType, text: loggedText, callback: callback && callback.data }));
     return okHtmlOutput_();
   }
 
@@ -246,6 +258,21 @@ function handleOmadTelegramUpdate_(update, doc, configSheet) {
   if (callback) {
     answerCallbackQuery_(callback.id);
     processOmadCallback_(callback, chatId, key, cache, doc, configSheet, fromId);
+    return okHtmlOutput_();
+  }
+
+  // A reply to a voice-entry card corrects that card (28_voice_entry.gs),
+  // spoken or typed -- even while a /yangi step waits: the reply says which
+  // conversation it belongs to.
+  if (isVoiceCorrection_(message, chatId, cache)) {
+    handleVoiceCorrection_(message, chatId, fromId, doc, cache);
+    return okHtmlOutput_();
+  }
+
+  // A voice message is a dictated transaction (28_voice_entry.gs). It ends in
+  // a confirmation card, never in a row, and leaves a /yangi session alone.
+  if (isVoiceTelegramMessage_(message)) {
+    handleVoiceTelegramMessage_(message, chatId, fromId, doc, cache, { voice: message.voice });
     return okHtmlOutput_();
   }
 
@@ -270,6 +297,14 @@ function handleOmadTelegramUpdate_(update, doc, configSheet) {
     return okHtmlOutput_();
   }
 
+  // The same note, typed instead of spoken: only when no wizard is waiting for
+  // an answer, so an amount typed for /yangi is never read as a dictation.
+  var session = safeParseJSON_(cache.get(key), null);
+  if ((!session || !session.step) && isVoiceTypedNote_(text)) {
+    handleVoiceTelegramMessage_(message, chatId, fromId, doc, cache, { text: text });
+    return okHtmlOutput_();
+  }
+
   processOmadTextStep_(text, chatId, key, cache, doc, configSheet, fromId);
   return okHtmlOutput_();
 }
@@ -290,6 +325,13 @@ function processOmadCallback_(callback, chatId, key, cache, doc, configSheet, fr
   // discipline.
   if (data.indexOf("bot_vz") === 0) {
     handleTaskWizardCallback_(callback, chatId, key, cache, data, doc, fromId);
+    return;
+  }
+
+  // The buttons under a voice-entry card. Its draft lives under its own cache
+  // key, so this too is answered before the accounting session is read.
+  if (isVoiceTelegramCallback_(data)) {
+    handleVoiceTelegramCallback_(callback, chatId, data, doc, fromId, cache);
     return;
   }
 

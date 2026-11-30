@@ -164,10 +164,17 @@
         };
       },
       base64Encode: function (value) {
+        // The bytes of a downloaded file (httpResponse.getContent) arrive with
+        // the base64 they were recorded as. A replayed run encodes the same
+        // file again on every pass, so it is handed back rather than rebuilt.
+        if (value && typeof value.__base64 === 'string') return value.__base64;
         var bytes = typeof value === 'string' ? sha.utf8(value) : sha.toBytes(value);
         var binary = '';
-        for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i] & 0xff);
         return btoa(binary);
+      },
+      base64Decode: function (value) {
+        return sha.toSigned(base64ToBytes(String(value)));
       },
       sleep: function () {}
     };
@@ -181,12 +188,31 @@
 
   // ------------------------------------------------------------ the network
 
-  /** A recorded answer, shaped like UrlFetchApp's HTTPResponse. */
+  function base64ToBytes(text) {
+    var binary = atob(text);
+    var bytes = new Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  /**
+   * A recorded answer, shaped like UrlFetchApp's HTTPResponse.
+   *
+   * An answer is text unless whoever performed the request recorded `base64`
+   * instead -- a file (a Telegram voice message), whose bytes do not survive
+   * being read as text. `getContent()` is how the backend asks for those.
+   */
   function httpResponse(answer) {
     var headers = answer.headers || {};
     return {
       getResponseCode: function () { return answer.code; },
-      getContentText: function () { return answer.text; },
+      getContentText: function () { return answer.text || ''; },
+      getContent: function () {
+        if (typeof answer.base64 !== 'string') return signedBytes(answer.text || '');
+        var bytes = sha.toSigned(base64ToBytes(answer.base64));
+        bytes.__base64 = answer.base64;
+        return bytes;
+      },
       getHeaders: function () { return headers; },
       getAllHeaders: function () { return headers; }
     };
@@ -265,6 +291,11 @@
   /**
    * CacheService over app_cache. Reads stop the run; writes are deferred, and
    * an overlay makes this run see its own writes.
+   *
+   * A read the database did not answer throws, as Apps Script's CacheService
+   * does when its service fails: a claim the code cannot see is not "no
+   * claim". (A missing or expired row is a miss, as there.) A write that was
+   * not stored is the executor's to catch: see `releasesLease`.
    */
   function createDatabaseCache(io, defer, env, now) {
     var overlay = {};
@@ -281,10 +312,15 @@
           method: 'get', headers: headers, body: null, muteHttpExceptions: true
         };
         var answer = io(requestKey(request), { kind: 'fetch', request: request });
-        if (!answer || answer.transportError || answer.code !== 200) return null;
+        var failure = 'Exception: Service error: CacheService (app_cache ';
+        if (!answer || answer.transportError) throw new Error(failure + 'unreachable)');
+        if (answer.code !== 200) throw new Error(failure + 'answered ' + answer.code + ')');
+        // PostgREST answers a lookup with an array, empty when there is no
+        // row. Anything else (an empty body, an object) is not a miss.
         var rows;
-        try { rows = JSON.parse(answer.text || '[]'); } catch (error) { return null; }
-        if (!rows || !rows.length) return null;
+        try { rows = JSON.parse(String(answer.text || '')); } catch (error) { rows = null; }
+        if (!Array.isArray(rows)) throw new Error(failure + 'answer unreadable)');
+        if (!rows.length) return null;
         if (new NativeDate(rows[0].expires_at).getTime() <= now()) return null;
         return rows[0].value;
       },

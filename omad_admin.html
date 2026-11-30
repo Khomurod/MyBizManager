@@ -221,9 +221,14 @@
     <!-- 2-TAB: YANGI (ENTRY) -->
     <div id="tab-entry" class="tab-content">
         <div class="mx-auto max-w-2xl">
-            <div class="mb-5">
-                <h1 class="ui-page-title">Yangi yozuv</h1>
-                <p class="ui-page-desc">Bir amal — bir nechta summa va valyuta bo'lishi mumkin</p>
+            <div class="mb-5 flex flex-wrap items-end justify-between gap-3">
+                <div>
+                    <h1 class="ui-page-title">Yangi yozuv</h1>
+                    <p class="ui-page-desc">Bir amal — bir nechta summa va valyuta bo'lishi mumkin</p>
+                </div>
+                <button type="button" onclick="openVoiceEntry()" class="voice-open-btn ui-btn ui-btn-soft-primary ui-btn-sm">
+                    <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#mic"></use></svg>Ovoz bilan
+                </button>
             </div>
 
             <div class="ui-seg mb-3" role="group" aria-label="Yozuv turi">
@@ -301,9 +306,14 @@
                 <h1 class="ui-page-title">Ommaviy kiritish</h1>
                 <p class="ui-page-desc">Ko'p mustaqil amal — bitta saqlash</p>
             </div>
-            <button onclick="clearBulkGrid()" id="bulkClearBtn" class="ui-btn ui-btn-ghost-danger ui-btn-sm">
-                <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#trash-2"></use></svg>Tozalash
-            </button>
+            <div class="flex items-center gap-2">
+                <button type="button" onclick="openVoiceEntry()" class="voice-open-btn ui-btn ui-btn-soft-primary ui-btn-sm">
+                    <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#mic"></use></svg>Ovoz bilan
+                </button>
+                <button onclick="clearBulkGrid()" id="bulkClearBtn" class="ui-btn ui-btn-ghost-danger ui-btn-sm">
+                    <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#trash-2"></use></svg>Tozalash
+                </button>
+            </div>
         </div>
 
         <div class="grid grid-cols-1 gap-4 lg:grid-cols-3 lg:gap-6">
@@ -658,6 +668,71 @@
                         <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#webhook"></use></svg>Webhook</button>
                 </div>
             </div>
+
+            <!--
+                Ovozli kiritish. Ikkala kalit ham bot tokeni kabi: brauzerdan
+                faqat yoziladi, serverdan hech qachon qaytib kelmaydi.
+            -->
+            <div class="card ui-card ui-card-body xl:col-span-2">
+                <div class="mb-1 flex items-center justify-between">
+                    <h3 class="ui-card-title">Ovozli kiritish (AI)</h3>
+                    <svg class="ui-icon text-slate-400" aria-hidden="true"><use href="assets/icons/lucide.svg#mic"></use></svg>
+                </div>
+                <p class="ui-card-desc mb-4">
+                    Telegramda botga ovozli xabar yuboring yoki bu yerda «Ovoz bilan» tugmasini bosing. Yozuv faqat siz
+                    tasdiqlaganingizdan keyin saqlanadi.
+                </p>
+
+                <div class="grid grid-cols-1 gap-4 xl:grid-cols-2 xl:items-start">
+                    <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-1 text-sm">
+                        <div class="ui-stat-row">
+                            <span class="text-slate-600">Claude API (matn tahlili)</span>
+                            <span id="voiceAnthropicStatus" class="text-right font-semibold text-slate-500">Tekshirilmoqda...</span>
+                        </div>
+                        <div class="ui-stat-row">
+                            <span class="text-slate-600">Gemini API (ovoz → matn)</span>
+                            <span id="voiceSttStatus" class="text-right font-semibold text-slate-500">Tekshirilmoqda...</span>
+                        </div>
+                        <div class="ui-stat-row">
+                            <span class="text-slate-600">Holat</span>
+                            <span id="voiceReadyStatus" class="text-right font-semibold text-slate-500">Noma'lum</span>
+                        </div>
+                    </div>
+
+                    <div class="space-y-4">
+                        <div>
+                            <label class="ui-label" for="voiceAnthropicKey">Claude API kaliti</label>
+                            <input type="password" id="voiceAnthropicKey" autocomplete="off" placeholder="sk-ant-..." class="ui-input">
+                            <p class="ui-hint">console.anthropic.com → API Keys. Bo'sh qoldirilsa mavjud kalit o'zgarmaydi.</p>
+                        </div>
+                        <div>
+                            <label class="ui-label" for="voiceSttKey">Gemini API kaliti</label>
+                            <input type="password" id="voiceSttKey" autocomplete="off" placeholder="AIza..." class="ui-input">
+                            <p class="ui-hint">aistudio.google.com → Get API key. Kalitlar hech qachon qayta ko'rsatilmaydi.</p>
+                        </div>
+                        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                            <div>
+                                <label class="ui-label" for="voiceParseModel">Claude modeli</label>
+                                <input type="text" id="voiceParseModel" autocomplete="off" spellcheck="false" placeholder="claude-sonnet-5-5" class="ui-input">
+                            </div>
+                            <div>
+                                <label class="ui-label" for="voiceSttModel">Ovoz modeli</label>
+                                <input type="text" id="voiceSttModel" autocomplete="off" spellcheck="false" placeholder="gemini-3.8-flash" class="ui-input">
+                            </div>
+                        </div>
+                        <p class="ui-hint -mt-2">Modellarni odatda o'zgartirish shart emas. Bo'sh qoldirilsa standart model ishlatiladi.</p>
+                    </div>
+                </div>
+
+                <div id="voiceSettingsMessage" class="hidden mt-4 rounded-xl p-3 text-sm font-semibold"></div>
+
+                <div class="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <button onclick="saveVoiceSettings()" id="voiceSettingsSaveBtn" class="ui-btn ui-btn-primary">
+                        <svg class="ui-icon" aria-hidden="true"><use href="assets/icons/lucide.svg#save"></use></svg>Saqlash</button>
+                    <button onclick="testVoiceSettings()" id="voiceSettingsTestBtn" class="ui-btn ui-btn-secondary">
+                        <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#plug"></use></svg>Tekshirish</button>
+                </div>
+            </div>
             </div>
         </section>
 
@@ -905,6 +980,71 @@
         </div>
     </div>
 
+    <!--
+      OVOZ BILAN KIRITISH. Uch bosqich: aytish (yoki yozish) → qoralama → tasdiqlash.
+      Qoralama ko'rsatilguncha va "Tasdiqlash" bosilguncha hech narsa saqlanmaydi.
+    -->
+    <div id="voiceModal" class="hidden ui-modal-backdrop" onclick="dismissVoiceEntry()">
+        <div class="ui-modal" role="dialog" aria-modal="true" aria-labelledby="voiceModalTitle" onclick="event.stopPropagation()">
+            <div class="ui-grabber"></div>
+            <div class="ui-modal-header">
+                <h3 class="ui-modal-title" id="voiceModalTitle">Ovoz bilan kiritish</h3>
+                <button onclick="requestCloseVoiceEntry()" class="ui-icon-btn" aria-label="Yopish">
+                    <svg class="ui-icon" aria-hidden="true"><use href="assets/icons/lucide.svg#x"></use></svg>
+                </button>
+            </div>
+            <div class="ui-modal-body">
+                <div id="voiceStepInput">
+                    <p class="mb-3 text-sm text-slate-600">
+                        O'zbekcha, ruscha yoki aralash ayting. Masalan:
+                        <span class="font-semibold text-slate-900">«Alisherdan noyabr uchun besh yuz dollar ijara oldim»</span>.
+                    </p>
+                    <button type="button" id="voiceRecordBtn" onclick="toggleVoiceRecording()" class="ui-btn ui-btn-primary ui-btn-lg ui-btn-block">
+                        <svg class="ui-icon" aria-hidden="true"><use href="assets/icons/lucide.svg#mic"></use></svg><span id="voiceRecordLabel">Yozishni boshlash</span>
+                    </button>
+                    <p id="voiceRecordStatus" class="mt-2 min-h-5 text-center text-sm text-slate-500" aria-live="polite"></p>
+
+                    <div class="ui-divider my-4"></div>
+                    <label class="ui-label" for="voiceText">Yoki matn bilan yozing</label>
+                    <textarea id="voiceText" rows="2" maxlength="3000" class="ui-input" placeholder="Aptekadan 1 mln ijara oldim, bankdan 350 ming svetga to'ladim"></textarea>
+                    <button type="button" id="voiceTextBtn" onclick="submitVoiceText()" class="ui-btn ui-btn-secondary ui-btn-block mt-2">
+                        <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#sparkles"></use></svg>Tahlil qilish
+                    </button>
+                </div>
+
+                <div id="voiceStepWorking" class="hidden py-10 text-center" aria-live="polite">
+                    <svg class="ui-icon ui-icon-lg ui-spin mx-auto text-blue-600" aria-hidden="true"><use href="assets/icons/lucide.svg#loader-circle"></use></svg>
+                    <p id="voiceWorkingText" class="mt-3 text-sm font-semibold text-slate-700">Aniqlanmoqda…</p>
+                </div>
+
+                <div id="voiceStepDraft" class="hidden">
+                    <div id="voiceDraftBanner" class="ui-alert ui-alert-info mb-3">Hali hech narsa saqlanmadi. Tekshirib, tasdiqlang.</div>
+                    <p class="ui-eyebrow mb-1">Eshitildi</p>
+                    <p id="voiceTranscript" class="mb-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm italic text-slate-700"></p>
+                    <div id="voiceEntries" class="space-y-2"></div>
+                    <div id="voiceNote" class="hidden ui-alert ui-alert-warning mt-3"></div>
+
+                    <button type="button" id="voiceConfirmBtn" onclick="confirmVoiceDraft()" class="ui-btn ui-btn-success ui-btn-lg ui-btn-block mt-4">
+                        <svg class="ui-icon" aria-hidden="true"><use href="assets/icons/lucide.svg#check"></use></svg><span id="voiceConfirmLabel">Tasdiqlash va saqlash</span>
+                    </button>
+                    <div class="mt-2 grid grid-cols-2 gap-2">
+                        <button type="button" id="voiceEditBtn" onclick="editVoiceDraft()" class="ui-btn ui-btn-secondary">
+                            <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#pencil"></use></svg>Tahrirlash
+                        </button>
+                        <button type="button" id="voiceRetryBtn" onclick="resetVoiceEntry()" class="ui-btn ui-btn-secondary">
+                            <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#rotate-ccw"></use></svg>Qayta aytish
+                        </button>
+                    </div>
+                </div>
+
+                <div id="voiceError" class="hidden ui-alert ui-alert-danger mt-3" role="alert"></div>
+                <button type="button" id="voiceSettingsLink" onclick="openVoiceSettings()" class="hidden ui-btn ui-btn-secondary ui-btn-block mt-2">
+                    <svg class="ui-icon ui-icon-sm" aria-hidden="true"><use href="assets/icons/lucide.svg#settings"></use></svg>Sozlamalarni ochish
+                </button>
+            </div>
+        </div>
+    </div>
+
     <!-- MENU: bottom bar on a phone, sidebar menu on desktop -->
     <nav class="ui-appnav" aria-label="Asosiy menyu">
         <button onclick="switchTab('dash')" id="nav-dash" class="nav-item ui-appnav-item active">
@@ -939,5 +1079,7 @@
     <script src="assets/omad/12-app.js"></script>
     <!-- After 12-app.js: it wraps switchTab and callBackend, both defined there. -->
     <script src="assets/omad/13-bulk.js"></script>
+    <!-- After 13-bulk.js: "Tahrirlash" hands a draft to its grid. -->
+    <script src="assets/omad/14-voice.js"></script>
 </body>
 </html>

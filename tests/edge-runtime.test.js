@@ -99,6 +99,141 @@ test('the asynchronous loop gives the same answer', async () => {
   assert.deepStrictEqual(log.sort(), ['a', 'b', 'deferred:cache']);
 });
 
+test('what was cached under the lock is stored before the lock is given back', async () => {
+  // A claim written under the script lock (the Telegram voice path's "seen"
+  // and "saving" marks) must be in app_cache before the next holder can read
+  // it: on Apps Script a cache write is immediate, and the code relies on it.
+  for (const release of [
+    { key: 'POST https://db.example/rest/v1/rpc/mbm_unlock\n{"p_owner":"x_1"}' },
+    { key: 'POST https://db.example/rest/v1/rpc/mbm_apply\n{"ops":[{"op":"unlock","owner":"x_1"}]}' }
+  ]) {
+    const log = [];
+    const out = await executor.run({
+      makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+      invoke: G => {
+        G.io('POST https://db.example/rest/v1/rpc/mbm_lock\n{}', { name: 'lock' });
+        G.defer('POST app_cache', { name: 'claim' });
+        G.io(release.key, { name: 'release' });
+        return 'done';
+      },
+      perform: request => { log.push('start:' + request.name); return { code: 200, text: '{}' }; },
+      performDeferred: requests => new Promise(resolve => setTimeout(() => {
+        requests.forEach(r => log.push('stored:' + r.name));
+        resolve();
+      }, 20))
+    });
+    assert.strictEqual(out.result, 'done');
+    assert.deepStrictEqual(log, ['start:lock', 'stored:claim', 'start:release'], release.key);
+  }
+});
+
+test('a cache write before any other I/O still goes out beside it, not before it', async () => {
+  const log = [];
+  await executor.run({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => { G.defer('POST app_cache', { name: 'summary' }); G.io('GET rows', { name: 'read' }); return 1; },
+    perform: request => { log.push('start:' + request.name); return 'x'; },
+    performDeferred: requests => new Promise(resolve => setTimeout(() => {
+      requests.forEach(r => log.push('stored:' + r.name));
+      resolve();
+    }, 20))
+  });
+  assert.deepStrictEqual(log, ['start:read', 'stored:summary'], 'only a release waits for the cache');
+});
+
+test('a cache write made under the lock that was not stored stops the run before the lock is given back', async () => {
+  // A claim the next holder cannot see is no claim: what comes after the lock
+  // (a paid call, a save) must not run on it. The caller hands the lease back.
+  const lock = 'POST https://db.example/rest/v1/rpc/mbm_lock\n{"p_owner":"x_1"}';
+  const backend = log => ({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => {
+      G.io(lock, { name: 'lock' });
+      G.defer('POST app_cache', { name: 'claim' });
+      G.io('POST https://db.example/rest/v1/rpc/mbm_unlock\n{"p_owner":"x_1"}', { name: 'release' });
+      G.io('POST https://api.example/paid', { name: 'paid' });
+      return 'done';
+    },
+    perform: request => {
+      log.push(request.name);
+      return request.name === 'lock' ? { code: 200, text: '{"acquired":true}' } : { code: 200, text: '{}' };
+    }
+  });
+  for (const [label, performDeferred] of [
+    ['an HTTP failure', () => Promise.resolve([{ code: 500, text: 'boom' }])],
+    ['a transport failure', () => Promise.resolve([{ transportError: 'Exception: timeout' }])],
+    ['a sender that threw', () => Promise.reject(new Error('socket hang up'))]
+  ]) {
+    const log = [];
+    const tape = executor.createTape();
+    await assert.rejects(executor.run(Object.assign(backend(log), { tape, performDeferred })),
+      error => /not stored/.test(error.message) && error.lostUnderLock === true, label);
+    assert.deepStrictEqual(log, ['lock'], label + ': neither the release nor what follows went out');
+    assert.deepStrictEqual(executor.leasesLeftHeld(tape), ['x_1'], label + ': the lease is left for the caller to hand back');
+  }
+
+  const log = [];
+  assert.throws(() => executor.runSync(Object.assign(backend(log), { performDeferred: () => [{ code: 503 }] })), /not stored/);
+  assert.deepStrictEqual(log, ['lock'], 'the synchronous loop stops there too');
+
+  const stored = [];
+  const out = await executor.run(Object.assign(backend(stored), { performDeferred: () => Promise.resolve([{ code: 201 }]) }));
+  assert.strictEqual(out.result, 'done');
+  assert.deepStrictEqual(stored, ['lock', 'release', 'paid'], 'a stored write lets the run go on');
+});
+
+test('a cache write under the lock that went out with a read inside the lock and was lost stops the run there', async () => {
+  // The write is not always flushed by the release: a read inside the lock
+  // (the void record read before it is written) can carry it first.
+  const lock = 'POST https://db.example/rest/v1/rpc/mbm_lock\n{"p_owner":"x_1"}';
+  const backend = log => ({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => {
+      G.defer('POST app_cache', { name: 'early' });
+      G.io(lock, { name: 'lock' });
+      G.defer('DELETE app_cache', { name: 'removal' });
+      G.io('GET https://db.example/rest/v1/app_config', { name: 'read' });
+      G.io('POST https://db.example/rest/v1/rpc/mbm_unlock\n{"p_owner":"x_1"}', { name: 'release' });
+      G.io('POST https://api.example/paid', { name: 'paid' });
+      return 'done';
+    },
+    perform: request => {
+      log.push(request.name);
+      return request.name === 'lock' ? { code: 200, text: '{"acquired":true}' } : { code: 200, text: '{}' };
+    },
+    // Only the write made under the lock is refused.
+    performDeferred: requests => requests.map(r => (r.name === 'removal' ? { code: 503 } : { code: 201 }))
+  });
+
+  const log = [];
+  const tape = executor.createTape();
+  await assert.rejects(executor.run(Object.assign(backend(log), { tape })), error => error.lostUnderLock === true);
+  assert.deepStrictEqual(log, ['lock', 'read'], 'neither the release nor what follows went out');
+  assert.deepStrictEqual(executor.leasesLeftHeld(tape), ['x_1']);
+
+  const sync = [];
+  assert.throws(() => executor.runSync(backend(sync)), error => error.lostUnderLock === true);
+  assert.deepStrictEqual(sync, ['lock'], 'the synchronous loop stops before the read');
+
+  // The same write lost before the lock was taken costs a miss, as outside the lock.
+  const before = [];
+  const out = await executor.run(Object.assign(backend(before), {
+    performDeferred: requests => requests.map(r => (r.name === 'early' ? { code: 503 } : { code: 201 }))
+  }));
+  assert.strictEqual(out.result, 'done');
+  assert.deepStrictEqual(before, ['lock', 'read', 'release', 'paid']);
+});
+
+test('a cache write lost outside the lock costs a miss, not the request', async () => {
+  const out = await executor.run({
+    makeGlobals: ctx => ({ io: ctx.io, defer: ctx.defer }),
+    invoke: G => { G.defer('POST app_cache', { name: 'summary' }); return G.io('GET rows', { name: 'read' }); },
+    perform: () => 'rows',
+    performDeferred: () => Promise.resolve([{ code: 500 }])
+  });
+  assert.strictEqual(out.result, 'rows');
+});
+
 test('a run that asks for something else than the first run did is refused, not guessed', () => {
   let flip = false;
   assert.throws(() => executor.runSync({
@@ -255,6 +390,30 @@ test('the cache lives in app_cache: reads ask the database, writes go with the n
   assert.strictEqual(run(cache => cache.get('yangi_42')).result, null, 'and not once it has expired');
   run(cache => cache.remove('yangi_42'));
   assert.strictEqual(db.rows.app_cache.length, 0);
+});
+
+test('a cache read the database does not answer throws, as CacheService does; a missing row is a miss', () => {
+  const env = { supabaseUrl: 'https://db.example', supabaseKey: 'sb_secret_x' };
+  const read = answer => executor.runSync({
+    makeGlobals: ctx => ({ cache: shims.createDatabaseCache(ctx.io, ctx.defer, env, () => Date.UTC(2026, 10, 29)) }),
+    invoke: G => G.cache.get('voice_seen_1_2'),
+    perform: () => answer
+  });
+  for (const [label, answer] of [
+    ['an HTTP failure', { code: 500, text: 'boom' }],
+    ['a refusal', { code: 401, text: '{}' }],
+    ['a transport failure', { transportError: 'Exception: DNS error' }],
+    ['an unreadable answer', { code: 200, text: '<html>' }],
+    ['an empty answer', { code: 200, text: '' }],
+    ['an object where an array belongs', { code: 200, text: '{"message":"x"}' }]
+  ]) {
+    const out = read(answer);
+    assert.ok(out.error && /CacheService/.test(out.error.message), label);
+    assert.ok(!/sb_secret_x/.test(out.error.message), label + ': no key in the message');
+  }
+  assert.strictEqual(read({ code: 200, text: '[]' }).result, null);
+  assert.strictEqual(read({ code: 200, text: '[{"value":"1","expires_at":"2026-11-28T00:00:00Z"}]' }).result, null, 'expired');
+  assert.strictEqual(read({ code: 200, text: '[{"value":"1","expires_at":"2999-01-01T00:00:00Z"}]' }).result, '1');
 });
 
 // ------------------------------------------------------------------ the runtime wrapper

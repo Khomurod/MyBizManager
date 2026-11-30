@@ -400,7 +400,13 @@ function loadScript(options = {}) {
       newBlob: value => ({
         getBytes: () => Array.from(Buffer.from(String(value), 'utf8')).map(b => (b > 127 ? b - 256 : b)),
         getDataAsString: () => String(value)
-      })
+      }),
+
+      // (Byte[]) or (String) in, as Apps Script takes them; signed bytes out.
+      base64Encode: value => (typeof value === 'string'
+        ? Buffer.from(value, 'utf8')
+        : Buffer.from(Array.from(value).map(b => b & 0xff))).toString('base64'),
+      base64Decode: value => Array.from(Buffer.from(String(value), 'base64')).map(b => (b > 127 ? b - 256 : b))
     },
 
     Session: {
@@ -566,12 +572,33 @@ function installEdgeRuntime(sandbox, supabase, cacheStore, options) {
     return false;
   };
 
-  const answer = response => ({
-    code: response.getResponseCode(),
-    text: String(response.getContentText() || ''),
-    headers: typeof response.getHeaders === 'function' ? (response.getHeaders() || {}) : {}
-  });
+  const answer = response => {
+    const recorded = {
+      code: response.getResponseCode(),
+      text: String(response.getContentText() || ''),
+      headers: typeof response.getHeaders === 'function' ? (response.getHeaders() || {}) : {}
+    };
+    // A file is recorded the way index.ts records one -- a successful answer
+    // whose content type says "bytes" (isBinaryContent there) -- so the shim's
+    // getContent() is what the test exercises, and an answer the production
+    // function would read as text is read as text here too.
+    let contentType = '';
+    for (const name of Object.keys(recorded.headers)) {
+      if (name.toLowerCase() === 'content-type') contentType = String(recorded.headers[name]);
+    }
+    const type = contentType.split(';')[0].trim().toLowerCase();
+    const binary = type === 'application/octet-stream' || type === 'application/ogg' ||
+      type.startsWith('audio/') || type.startsWith('video/') || type.startsWith('image/');
+    if (recorded.code >= 200 && recorded.code < 300 && binary && typeof response.getContent === 'function') {
+      recorded.base64 = Buffer.from(Array.from(response.getContent()).map(b => b & 0xff)).toString('base64');
+      recorded.text = '';
+    }
+    return recorded;
+  };
   const cacheAnswer = request => {
+    // A test may make the database refuse a cache call (`gas.__edgeCacheFault`).
+    const fault = sandbox.__edgeCacheFault && sandbox.__edgeCacheFault(request);
+    if (fault) return fault;
     const parsed = new URL(request.url);
     const keyFilter = parsed.searchParams.get('key');
     const key = keyFilter ? decodeURIComponent(keyFilter.replace(/^eq\./, '')) : '';
@@ -639,7 +666,9 @@ function installEdgeRuntime(sandbox, supabase, cacheStore, options) {
           makeGlobals: ctx => edgeShims.createEdgeGlobals(ctx, env),
           invoke: G => factory(G)[name](event),
           perform,
-          performDeferred: requests => requests.forEach(perform)
+          // An answer per request, in order, as index.ts gives them: a write
+          // the database refused is seen, as it is in production.
+          performDeferred: requests => requests.map(perform)
         });
       } finally {
         // As index.ts does: a lease a failed run kept is handed back.
