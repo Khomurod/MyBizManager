@@ -271,6 +271,8 @@ function loadScript(options = {}) {
   const triggers = (options.triggers || []).slice();
   const cacheStore = Object.assign({}, options.cache || {});
   const fetchCalls = [];
+  // Utilities.sleep is recorded, not waited: a test asserts the pause was taken.
+  const sleeps = [];
   const sentMessages = [];
   let uuidCounter = 0;
 
@@ -307,6 +309,7 @@ function loadScript(options = {}) {
     __spreadsheet: spreadsheet,
     __cache: cacheStore,
     __fetchCalls: fetchCalls,
+    __sleeps: sleeps,
     __sentMessages: sentMessages,
 
     PropertiesService: {
@@ -406,7 +409,8 @@ function loadScript(options = {}) {
       base64Encode: value => (typeof value === 'string'
         ? Buffer.from(value, 'utf8')
         : Buffer.from(Array.from(value).map(b => b & 0xff))).toString('base64'),
-      base64Decode: value => Array.from(Buffer.from(String(value), 'base64')).map(b => (b > 127 ? b - 256 : b))
+      base64Decode: value => Array.from(Buffer.from(String(value), 'base64')).map(b => (b > 127 ? b - 256 : b)),
+      sleep: ms => { sleeps.push(ms); }
     },
 
     Session: {

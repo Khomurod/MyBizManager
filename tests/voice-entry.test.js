@@ -1071,6 +1071,224 @@ test('the listener is asked again in the plainest form when it refuses an option
   assert.ok(card.text.includes('Aptekadan bir million oldim'));
 });
 
+// ------------------------------------------------------- a busy service
+
+const EDGE = process.env.MBM_RUNTIME === 'edge';
+const busy = (code = 503) => json({
+  error: { code, message: 'gemini-3.8-flash is currently experiencing high demand. Please try again later.', status: 'UNAVAILABLE' }
+}, code);
+/** Everything the owner was shown, sent or edited in. */
+const shown = gas => gas.__sentMessages.map(m => m.text).concat(edits(gas).map(e => e.text)).join('\n');
+
+const LISTENERS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const modelOf = params => JSON.parse(params.payload).model;
+const configSheet = gas => { gas.resetRequestMemos_(); return gas.appDoc_().getSheetByName('System_Config'); };
+const readConfig = (gas, key) => gas.getConfig(configSheet(gas), key);
+const writeConfig = (gas, key, value) => gas.setConfig(configSheet(gas), key, value);
+const health = gas => JSON.parse(readConfig(gas, 'Voice_Stt_Health') || '{}');
+
+test('a busy model hands the recording to the next one at once, and that one is asked first next time', () => {
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        models.push(modelOf(params));
+        return modelOf(params) === 'gemini-3.8-flash' ? busy() : geminiAnswer('Aptekadan bir million oldim');
+      }
+    }
+  });
+  const card = dictate(gas);
+  assert.deepStrictEqual(models, ['gemini-3.8-flash', 'gemini-3.5-flash']);
+  if (!EDGE) assert.deepStrictEqual(gas.__sleeps, [], 'another model is asked without waiting');
+  assert.ok(card.text.includes('Aptekadan bir million oldim'));
+  assert.strictEqual(buttons(card).length, 2);
+  assert.strictEqual(health(gas).active, 'gemini-3.5-flash');
+  assert.ok(!gas.__properties.VOICE_STT_MODEL, 'the owner\'s choice of model is not rewritten');
+
+  models.length = 0;
+  dictate(gas, voiceUpdate());
+  assert.deepStrictEqual(models, ['gemini-3.5-flash'], 'the busy model is not tried first again');
+});
+
+test('a model out of quota or unknown to Google hands over too', () => {
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        const model = modelOf(params);
+        models.push(model);
+        if (model === 'gemini-3.8-flash') return json({ error: { code: 429, message: 'quota' } }, 429);
+        if (model === 'gemini-3.5-flash') return json({ error: { code: 404, message: 'not found' } }, 404);
+        return geminiAnswer('Aptekadan bir million oldim');
+      }
+    }
+  });
+  const card = dictate(gas);
+  assert.deepStrictEqual(models, ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite']);
+  assert.ok(card.text.includes('Aptekadan bir million oldim'));
+});
+
+test('when every model is busy the first is asked once more after a pause, then the owner is told in Uzbek', () => {
+  const models = [];
+  const gas = boot({ script: { gemini: (url, params) => { models.push(modelOf(params)); return busy(); } } });
+  gas.doPost(postEvent(voiceUpdate()));
+
+  assert.deepStrictEqual(models, LISTENERS.concat('gemini-3.8-flash'));
+  if (!EDGE) assert.deepStrictEqual(gas.__sleeps, [1500]);
+  const said = shown(gas);
+  assert.ok(said.includes('Gemini API hozir band (503)'), said);
+  assert.ok(said.includes('barcha Gemini modellari sinab'));
+  assert.ok(said.includes('daqiqadan keyin qayta'));
+  assert.ok(!said.includes('high demand'), 'not the service\'s English');
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 0);
+  assert.strictEqual(draftKeys(gas).length, 0);
+  assert.strictEqual(transactions(gas).length, 0);
+});
+
+test('a recording in the web app goes through the same models and gets the same Uzbek answer', () => {
+  const models = [];
+  const gas = boot({ script: { gemini: (url, params) => { models.push(modelOf(params)); return busy(); } } });
+  const answer = post(gas, { action: 'voice_parse_entry', audio: { mime: 'audio/webm', data: 'AAAA' } });
+  assert.deepStrictEqual(models, LISTENERS.concat('gemini-3.8-flash'));
+  assert.strictEqual(answer.status, 'error');
+  assert.match(answer.message, /Gemini API hozir band \(503\)/);
+  assert.notStrictEqual(answer.code, 'voice_not_configured', 'the settings are fine: no way to them is offered');
+});
+
+test('a model Google does not know does not hide that the others were busy', () => {
+  const gas = boot({
+    script: {
+      gemini: (url, params) => (modelOf(params) === 'gemini-3.8-flash'
+        ? json({ error: { code: 404, message: 'models/gemini-3.8-flash is not found' } }, 404)
+        : busy())
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  const said = shown(gas);
+  assert.ok(said.includes('Gemini API hozir band (503)'), said);
+  assert.ok(!said.includes('404'));
+});
+
+test('a refused key after a busy model is what the owner hears about, and no further model is asked', () => {
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        models.push(modelOf(params));
+        return modelOf(params) === 'gemini-3.8-flash' ? busy() : json({ error: { code: 403, message: 'denied' } }, 403);
+      }
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.deepStrictEqual(models, ['gemini-3.8-flash', 'gemini-3.5-flash']);
+  const said = shown(gas);
+  assert.ok(said.includes('kalitni qabul qilmadi'), said);
+  assert.ok(!said.includes('hozir band'));
+  if (!EDGE) assert.deepStrictEqual(gas.__sleeps, [], 'no pause: asking again would not help');
+});
+
+test('a plain retry that cannot reach Google ends the round', () => {
+  let asked = 0;
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        asked += 1;
+        if (JSON.parse(params.payload).generation_config) return json({ error: { code: 400, message: 'Unknown field' } }, 400);
+        throw new Error('connection reset');
+      }
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.strictEqual(asked, 2, 'one model, asked twice; the others are not tried');
+  assert.ok(shown(gas).includes("bog'lanib bo'lmadi"));
+});
+
+test('a model the last check did not find is not asked first even if it was the one remembered', () => {
+  const models = [];
+  const gas = boot({ script: { gemini: (url, params) => { models.push(modelOf(params)); return geminiAnswer('Aptekadan bir million oldim'); } } });
+  writeConfig(gas, 'Voice_Stt_Health', JSON.stringify({
+    active: 'gemini-3.8-flash', checkedAt: Date.now(),
+    results: [{ model: 'gemini-3.8-flash', code: 404, ms: 10 }, { model: 'gemini-3.5-flash', code: 503, ms: 10 }]
+  }));
+  dictate(gas);
+  assert.deepStrictEqual(models, ['gemini-3.5-flash']);
+});
+
+test('a model chosen in Sozlamalar is asked first, and the list stands behind it', () => {
+  const models = [];
+  const gas = boot({
+    properties: { VOICE_STT_MODEL: 'gemini-3.5-flash-lite' },
+    script: { gemini: (url, params) => { models.push(modelOf(params)); return busy(); } }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.deepStrictEqual(models.slice(0, 4),
+    ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']);
+});
+
+test('a model the last check did not find is not offered a recording', () => {
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        models.push(modelOf(params));
+        return modelOf(params) === 'gemini-3.5-flash-lite'
+          ? json({ error: { code: 404, message: 'not found' } }, 404)
+          : busy();
+      }
+    }
+  });
+  gas.__properties.VOICE_STT_API_KEY = GEMINI_KEY;
+  post(gas, { action: 'test_voice_settings' });
+  models.length = 0;
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.ok(!models.includes('gemini-3.5-flash-lite'), models.join(','));
+});
+
+test('a refused key is not asked again: only "busy" is', () => {
+  let asked = 0;
+  const gas = boot({
+    script: { gemini: () => { asked += 1; return json({ error: { code: 403, message: 'API key not valid' } }, 403); } }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.strictEqual(asked, 1);
+  assert.ok(shown(gas).includes('kalitni qabul qilmadi'));
+  if (!EDGE) assert.deepStrictEqual(gas.__sleeps, []);
+});
+
+test('an overloaded reader is asked once more after a pause', () => {
+  let asked = 0;
+  const gas = boot({
+    script: {
+      claude: () => {
+        asked += 1;
+        return asked === 1
+          ? json({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }, 529)
+          : claudeAnswer([rentEntry()]);
+      }
+    }
+  });
+  const card = dictate(gas);
+  assert.strictEqual(asked, 2);
+  assert.ok(card.text.includes('500 USD'));
+  assert.strictEqual(buttons(card).length, 2);
+});
+
+test('a reader still overloaded is reported as busy, in Uzbek, and nothing is drafted', () => {
+  let asked = 0;
+  const gas = boot({
+    script: {
+      claude: () => {
+        asked += 1;
+        return json({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }, 529);
+      }
+    }
+  });
+  gas.doPost(postEvent(voiceUpdate()));
+  assert.strictEqual(asked, 2);
+  assert.ok(shown(gas).includes('Claude API hozir band (529)'));
+  assert.strictEqual(draftKeys(gas).length, 0);
+});
+
 test('the reader is asked again without a fallback when its model does not take one', () => {
   const seen = [];
   const gas = boot({
@@ -1160,6 +1378,33 @@ test('without the keys the owner is told where to enter them, and nothing is cal
   assert.ok(gas.__sentMessages.some(m => m.text.includes('hali sozlanmagan')));
   assert.strictEqual(callsTo(gas, '/getFile').length, 0);
   assert.strictEqual(callsTo(gas, 'googleapis.com').length, 0);
+});
+
+test('with only the Claude key, a voice message is told the Gemini key is missing and that typing works', () => {
+  const gas = boot({ properties: { VOICE_STT_API_KEY: '' } });
+  gas.doPost(postEvent(voiceUpdate()));
+
+  const told = gas.__sentMessages.map(m => m.text).join('\n');
+  assert.ok(told.includes('Gemini kaliti kerak'), 'the missing key is named');
+  assert.ok(told.includes('matn bilan'), 'a typed note is offered meanwhile');
+  assert.ok(!told.includes('hali sozlanmagan'), 'not "nothing is set up": the Claude key is in');
+  assert.strictEqual(callsTo(gas, '/getFile').length, 0);
+  assert.strictEqual(callsTo(gas, 'googleapis.com').length, 0);
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 0);
+});
+
+test('with only the Claude key, a recording in the web app names the missing Gemini key', () => {
+  const gas = boot({ properties: { VOICE_STT_API_KEY: '' } });
+  const answer = post(gas, { action: 'voice_parse_entry', audio: { mime: 'audio/webm', data: 'AAAA' } });
+
+  assert.strictEqual(answer.status, 'error');
+  assert.strictEqual(answer.code, 'voice_not_configured', 'the dialog still offers the way to the settings');
+  assert.match(answer.message, /Gemini kaliti kerak/);
+  assert.strictEqual(callsTo(gas, 'googleapis.com').length, 0);
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 0);
+
+  // A typed note in the same dialog is read.
+  assert.strictEqual(post(gas, { action: 'voice_parse_entry', text: 'Alisherdan besh yuz dollar ijara oldim' }).status, 'success');
 });
 
 test('a voice message too long to be a note is refused before it is downloaded', () => {
@@ -1388,24 +1633,109 @@ test('neither key is ever written to a sheet or a log', () => {
   assert.ok(!gas.redactSecrets_('x-goog-api-key: AIzaRotatedKey_0123456789abcdefghij').includes('Rotated'));
 });
 
-test('"Tekshirish" asks each service about its key and model, and spends nothing', () => {
+test('"Tekshirish" asks Claude about its key and model for free, and every Gemini model for one word', () => {
   const gas = boot({
     script: {
       claude: (url, params) => (params.method === 'get' ? json({ id: 'claude-sonnet-5-5' }) : claudeAnswer([])),
-      gemini: (url, params) => (params.method === 'get'
-        ? json({ error: { code: 404, message: 'models/gemini-3.8-flash is not found' } }, 404)
-        : geminiAnswer('x'))
+      gemini: (url, params) => {
+        const model = modelOf(params);
+        if (model === 'gemini-3.8-flash') return busy();
+        if (model === 'gemini-3.5-flash-lite') return json({ error: { code: 404, message: 'not found' } }, 404);
+        return geminiAnswer('OK');
+      }
     }
   });
   const result = post(gas, { action: 'test_voice_settings' });
 
   assert.strictEqual(result.anthropic.ok, true);
+  const claude = callsTo(gas, 'anthropic.com');
+  assert.deepStrictEqual(claude.map(c => c.params.method), ['get']);
+  assert.ok(claude[0].url.endsWith('/v1/models/claude-sonnet-5-5'));
+
+  const gemini = callsTo(gas, 'googleapis.com');
+  assert.deepStrictEqual(gemini.map(c => modelOf(c.params)), LISTENERS);
+  for (const call of gemini) {
+    const body = bodyOf(call);
+    assert.ok(call.url.endsWith('/v1beta/interactions'));
+    assert.strictEqual(body.store, false);
+    assert.deepStrictEqual(body.input, [{ type: 'text', text: 'Reply with the single word: OK' }], 'one word, no recording');
+  }
+
+  assert.strictEqual(result.stt.ok, true);
+  assert.match(result.stt.message, /asosiy model: gemini-3\.5-flash/);
+  assert.match(result.stt.message, /gemini-3\.8-flash: band \(503\)/);
+  assert.match(result.stt.message, /gemini-3\.5-flash-lite: topilmadi \(404\)/);
+  assert.strictEqual(result.settings.sttActiveModel, 'gemini-3.5-flash');
+  assert.ok(result.settings.sttCheckedAt > 0);
+  assert.strictEqual(health(gas).active, 'gemini-3.5-flash');
+});
+
+test('"Tekshirish" with every Gemini model busy says so and keeps the model asked first', () => {
+  const gas = boot({ script: { gemini: busy() } });
+  const before = { active: 'gemini-3.5-flash', checkedAt: 1 };
+  writeConfig(gas, 'Voice_Stt_Health', JSON.stringify(before));
+  const result = post(gas, { action: 'test_voice_settings' });
   assert.strictEqual(result.stt.ok, false);
-  assert.ok(result.stt.message.includes('404'));
-  const calls = gas.__fetchCalls.filter(c => /anthropic|googleapis/.test(c.url));
-  assert.deepStrictEqual(calls.map(c => c.params.method), ['get', 'get']);
-  assert.ok(calls[0].url.endsWith('/v1/models/claude-sonnet-5-5'));
-  assert.ok(calls[1].url.endsWith('/v1beta/models/gemini-3.8-flash'));
+  assert.match(result.stt.message, /hech bir modelda javob bermadi/);
+  assert.strictEqual(health(gas).active, 'gemini-3.5-flash');
+});
+
+test('a refused Gemini key ends "Tekshirish" at the first model: every model would say the same', () => {
+  const gas = boot({ script: { gemini: json({ error: { code: 403, message: 'API key not valid' } }, 403) } });
+  const result = post(gas, { action: 'test_voice_settings' });
+  assert.strictEqual(callsTo(gas, 'googleapis.com').length, 1);
+  assert.strictEqual(result.stt.ok, false);
+  assert.match(result.stt.message, /kalitni qabul qilmadi/);
+});
+
+// ---------------------------------------------- the three-times-a-day check
+
+test('the timed jobs check the Gemini models every eight hours, and only when a key is in', () => {
+  const HOUR = 60 * 60 * 1000;
+  const models = [];
+  const gas = boot({
+    script: {
+      gemini: (url, params) => {
+        models.push(modelOf(params));
+        return modelOf(params) === 'gemini-3.8-flash' ? busy() : geminiAnswer('OK');
+      }
+    }
+  });
+  const now = Date.now();
+  gas.voiceCheckListenersIfDue_(gas.appDoc_(), now);
+  assert.deepStrictEqual(models, LISTENERS);
+  assert.strictEqual(health(gas).active, 'gemini-3.5-flash');
+  assert.strictEqual(health(gas).activeBy, 'check');
+
+  models.length = 0;
+  gas.voiceCheckListenersIfDue_(gas.appDoc_(), now + 7 * HOUR);
+  assert.deepStrictEqual(models, [], 'not again within eight hours');
+
+  // 3.8 has recovered: the next check makes it the first again.
+  gas.__script.gemini = (url, params) => { models.push(modelOf(params)); return geminiAnswer('OK'); };
+  gas.voiceCheckListenersIfDue_(gas.appDoc_(), now + 8 * HOUR + 1);
+  assert.deepStrictEqual(models, LISTENERS);
+  assert.strictEqual(health(gas).active, 'gemini-3.8-flash');
+
+  const keyless = boot({ properties: { VOICE_STT_API_KEY: '' } });
+  assert.strictEqual(keyless.voiceCheckListenersIfDue_(keyless.appDoc_(), now), null);
+  assert.strictEqual(callsTo(keyless, 'googleapis.com').length, 0);
+});
+
+test('the five-minute job runs the check, and a failure in it never puts the key in a log', () => {
+  const gas = boot({ script: { gemini: () => { throw new Error('boom ' + GEMINI_KEY); } } });
+  gas.processPendingTelegramJobs();
+  assert.ok(health(gas).checkedAt > 0, 'the check ran from the timed jobs');
+  const logged = JSON.stringify(gas.__spreadsheet.getSheetByName('Telegram_Debug_Log')
+    ? gas.__spreadsheet.getSheetByName('Telegram_Debug_Log').getDataRange().getValues() : []);
+  assert.ok(!logged.includes(GEMINI_KEY), 'the key is never logged');
+});
+
+test('a new Gemini key or a newly chosen model starts the order afresh', () => {
+  const gas = boot();
+  writeConfig(gas, 'Voice_Stt_Health', JSON.stringify({ active: 'gemini-3.5-flash', checkedAt: Date.now() }));
+  assert.strictEqual(post(gas, { action: 'save_voice_settings', sttModel: 'gemini-3.1-flash-lite' }).status, 'success');
+  assert.deepStrictEqual(health(gas), {});
 });
 
 // ------------------------------------------------ fixing a card on the card
@@ -1544,6 +1874,19 @@ test('a spoken reply to a card is heard, then read with the note', () => {
   assert.strictEqual(heardCount, 2);
   assert.ok(asked[1].includes('<correction>bankdan, naqd emas</correction>'));
   assert.ok(edits(gas).some(e => e.text.includes('500 USD</b> · Bank')));
+});
+
+test('with only the Claude key, a spoken correction names the missing Gemini key and leaves the card', () => {
+  const gas = boot({ properties: { VOICE_STT_API_KEY: '' }, script: { telegram: countingTelegram() } });
+  gas.doPost(postEvent(textUpdate('Alisherdan besh yuz dollar ijara oldim')));
+  const card = lastEdit(gas);
+  const editsBefore = edits(gas).length;
+  gas.doPost(postEvent(replyUpdate(card.message_id, '', true)));
+
+  assert.ok(gas.__sentMessages.some(m => m.text.includes('Gemini kaliti kerak')));
+  assert.strictEqual(edits(gas).length, editsBefore, 'the card is not redrawn');
+  assert.strictEqual(callsTo(gas, '/getFile').length, 0);
+  assert.strictEqual(callsTo(gas, 'anthropic.com').length, 1, 'only the first reading');
 });
 
 test('a correction that arrives after the card was confirmed is not applied', () => {

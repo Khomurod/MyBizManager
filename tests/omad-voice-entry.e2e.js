@@ -96,7 +96,9 @@ function bootBackend(options = {}) {
     fetch: (url, params) => {
       if (url.indexOf('generativelanguage.googleapis.com') !== -1) {
         if (params.method === 'get') return json({ name: 'models/gemini-3.8-flash' });
-        heard.push(JSON.parse(params.payload).input.find(part => part.type === 'audio'));
+        // "Tekshirish" asks each model for one word, with no recording in it.
+        const audio = JSON.parse(params.payload).input.find(part => part.type === 'audio');
+        if (audio) heard.push(audio);
         return json({ status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: script.transcript }] }] });
       }
       if (url.indexOf('api.anthropic.com') !== -1) {
@@ -651,6 +653,33 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
     }
   });
 
+  test('with only the Claude key, a recording names the missing Gemini key and typing still works', async () => {
+    const { page, context, backend, pageErrors } = await openAdmin({ properties: { VOICE_STT_API_KEY: '' } });
+    try {
+      await page.click('#tab-entry .voice-open-btn');
+      await page.click('#voiceRecordBtn');
+      await page.waitForFunction(() => /To'xtatish/.test(document.getElementById('voiceRecordLabel').textContent));
+      await page.waitForTimeout(800);
+      await page.click('#voiceRecordBtn');
+      await page.waitForSelector('#voiceError:not(.hidden)');
+
+      const said = await page.textContent('#voiceError');
+      assert.match(said, /Gemini kaliti kerak/);
+      assert.doesNotMatch(said, /hali sozlanmagan/);
+      assert.ok(await page.isVisible('#voiceSettingsLink'), 'the way to the settings is offered');
+      assert.strictEqual(backend.__heard.length, 0, 'nothing was sent to be heard');
+
+      // The dialog is still open on its first step: the same note, typed.
+      await page.fill('#voiceText', 'Alisherdan besh yuz dollar ijara oldim');
+      await page.click('#voiceTextBtn');
+      await page.waitForSelector('#voiceStepDraft:not(.hidden)');
+      assert.strictEqual(storedRows(backend).length, 0);
+      assert.deepStrictEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('the settings card stores the keys and never shows them again', async () => {
     const { page, context, backend, pageErrors } = await openAdmin({ properties: { ANTHROPIC_API_KEY: '', VOICE_STT_API_KEY: '' } });
     try {
@@ -670,9 +699,11 @@ describe('Ovoz bilan kiritish, in a browser against the real backend', () => {
       const html = await page.content();
       assert.ok(!html.includes(ANTHROPIC_KEY) && !html.includes(GEMINI_KEY));
 
+      assert.match(await page.textContent('#voiceSttActiveStatus'), /Hali tekshirilmagan/);
       await page.click('#voiceSettingsTestBtn');
       await page.waitForFunction(() => /Claude API ishlayapti/.test(document.getElementById('voiceSettingsMessage').textContent));
-      assert.match(await page.textContent('#voiceSettingsMessage'), /Gemini API ishlayapti/);
+      assert.match(await page.textContent('#voiceSettingsMessage'), /Gemini API ishlayapti, asosiy model: gemini-3\.8-flash/);
+      assert.match(await page.textContent('#voiceSttActiveStatus'), /^gemini-3\.8-flash \(tekshirildi: \d\d\.\d\d \d\d:\d\d\)$/);
       assert.deepStrictEqual(pageErrors, []);
     } finally {
       await context.close();
