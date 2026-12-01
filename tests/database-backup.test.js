@@ -185,9 +185,12 @@ test('the nightly run is let in before the settings have moved to the database',
   const nightly = body => readJsonOutput(gas.doPost(postEvent(Object.assign({ action: 'run_database_backup' }, body))));
   assert.strictEqual(nightly({ cronSecret: 'cron-secret-0123456789abcdef' }).status, 'error', 'no row yet: refused');
   gas.__supabase.setProperty('EDGE_CRON_SECRET', 'cron-secret-0123456789abcdef');
-  assert.strictEqual(nightly({ cronSecret: 'cron-secret-0123456789abcdef' }).status, 'success');
+  const run = nightly({ cronSecret: 'cron-secret-0123456789abcdef' });
+  assert.strictEqual(run.status, 'success');
   assert.strictEqual(nightly({ cronSecret: 'cron-secret-0123456789abcdeX' }).status, 'error');
-  assert.strictEqual(files(gas).length, 1);
+  // The run is dated today: on the 1st (Tashkent) it also writes the month's copy.
+  assert.strictEqual(files(gas).length, run.backup.slots.length);
+  assert.ok(run.backup.slots.length >= 1);
 });
 
 test('the health check reports the last copy', () => {
