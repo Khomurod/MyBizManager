@@ -192,21 +192,38 @@ function applyMsgIdToGroup_(doc, group, messageId) {
  * A deletion the database queued (`unlessActive`, for rows retired with SQL) is
  * a conclusion, not an instruction: "nothing active is left behind this
  * message". A replacement may have taken the message over since, so it is
- * checked again here, against the stored rows and not the ones an earlier job
- * of this run read. The app's own deletions are done as asked.
+ * checked again here. The app's own deletions are done as asked.
+ *
+ * The check and the deletion are one step under the script lock, which also
+ * makes the check read the stored rows and not what an earlier job of this run
+ * read. No job can be claimed meanwhile, so the report of a replacement stored
+ * after the check always runs after the deletion: it finds the message gone and
+ * sends a new one. Without the lock another run could edit the message just
+ * before it is deleted here, and the active entry would be left without one.
  */
 function runOmadDeleteReportJob_(job, doc) {
   var messageId = String((job.payload && job.payload.messageId) || "");
   if (!messageId) return;
 
-  if (job.payload.unlessActive === true) {
-    storageReadAgain_(doc);
+  if (job.payload.unlessActive !== true) {
+    deleteOmadGroupMessage_(messageId);
+    return;
+  }
+
+  var lock = appScriptLock_();
+  lock.waitLock(20000);
+  try {
     var active = readOmadTransactions_(doc);
     for (var i = 0; i < active.length; i++) {
       if (String(active[i].msgId || "") === messageId) return;
     }
+    deleteOmadGroupMessage_(messageId);
+  } finally {
+    lock.releaseLock();
   }
+}
 
+function deleteOmadGroupMessage_(messageId) {
   var chatId = getOmadGroupChatId_();
   if (!chatId) throw new Error("Telegram guruh ID o'rnatilmagan.");
 

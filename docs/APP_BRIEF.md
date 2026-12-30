@@ -1024,8 +1024,10 @@ composes the message from data it already stored.
   seed, old entries): `set local mbm.ledger_reports = 'off';` first, in the
   same transaction.
   A deletion queued this way carries `unlessActive`: the worker drops it if an
-  active row carries the message by then. The app's own deletions are done as
-  asked.
+  active row carries the message by then. It checks and deletes under the script
+  lock, so no other run can claim the report of a replacement in between and
+  edit a message about to go; other writers wait for that one Telegram call.
+  The app's own deletions are done as asked, without the lock.
 - **An edit Telegram can never accept is settled, not retried.** "Message is not
   modified" (the correction changed nothing the text shows, the payment method
   say) counts as done; "message to edit not found" (it was deleted) sends the
