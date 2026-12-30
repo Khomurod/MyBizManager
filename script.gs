@@ -5276,13 +5276,15 @@ function applyMsgIdToGroup_(doc, group, messageId) {
  * A deletion the database queued (`unlessActive`, for rows retired with SQL) is
  * a conclusion, not an instruction: "nothing active is left behind this
  * message". A replacement may have taken the message over since, so it is
- * checked again here. The app's own deletions are done as asked.
+ * checked again here, against the stored rows and not the ones an earlier job
+ * of this run read. The app's own deletions are done as asked.
  */
 function runOmadDeleteReportJob_(job, doc) {
   var messageId = String((job.payload && job.payload.messageId) || "");
   if (!messageId) return;
 
   if (job.payload.unlessActive === true) {
+    storageReadAgain_(doc);
     var active = readOmadTransactions_(doc);
     for (var i = 0; i < active.length; i++) {
       if (String(active[i].msgId || "") === messageId) return;
@@ -16869,6 +16871,16 @@ function storagePrefetch_(doc, sheetNames) {
   if (doc && doc.__supabase && typeof doc.__prefetch === "function") doc.__prefetch(sheetNames || []);
 }
 
+/**
+ * Makes the next read ask the database again, for a decision that must not rest
+ * on what this request read a while ago. Outside the lock a request keeps each
+ * table it has read, and rows written with SQL never take the lock at all. A
+ * no-op on the spreadsheet, which keeps nothing.
+ */
+function storageReadAgain_(doc) {
+  if (doc && doc.__supabase && typeof doc.__forgetReads === "function") doc.__forgetReads();
+}
+
 function beginStorageBatch_() {
   STORAGE_BATCH_DEPTH_++;
 }
@@ -17442,6 +17454,7 @@ function supabaseDoc_(credentials, options) {
     credentials: credentials,
     __flush: function () { ctx.flush(); },
     __lockAcquired: function () { ctx.forgetReads(); },
+    __forgetReads: function () { ctx.forgetReads(); },
     /** The shared settings (app_properties), read with the request's other settings. */
     __properties: function () {
       if (!ctx.props) {

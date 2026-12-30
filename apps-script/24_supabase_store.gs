@@ -619,6 +619,16 @@ function storagePrefetch_(doc, sheetNames) {
   if (doc && doc.__supabase && typeof doc.__prefetch === "function") doc.__prefetch(sheetNames || []);
 }
 
+/**
+ * Makes the next read ask the database again, for a decision that must not rest
+ * on what this request read a while ago. Outside the lock a request keeps each
+ * table it has read, and rows written with SQL never take the lock at all. A
+ * no-op on the spreadsheet, which keeps nothing.
+ */
+function storageReadAgain_(doc) {
+  if (doc && doc.__supabase && typeof doc.__forgetReads === "function") doc.__forgetReads();
+}
+
 function beginStorageBatch_() {
   STORAGE_BATCH_DEPTH_++;
 }
@@ -1192,6 +1202,7 @@ function supabaseDoc_(credentials, options) {
     credentials: credentials,
     __flush: function () { ctx.flush(); },
     __lockAcquired: function () { ctx.forgetReads(); },
+    __forgetReads: function () { ctx.forgetReads(); },
     /** The shared settings (app_properties), read with the request's other settings. */
     __properties: function () {
       if (!ctx.props) {

@@ -192,13 +192,15 @@ function applyMsgIdToGroup_(doc, group, messageId) {
  * A deletion the database queued (`unlessActive`, for rows retired with SQL) is
  * a conclusion, not an instruction: "nothing active is left behind this
  * message". A replacement may have taken the message over since, so it is
- * checked again here. The app's own deletions are done as asked.
+ * checked again here, against the stored rows and not the ones an earlier job
+ * of this run read. The app's own deletions are done as asked.
  */
 function runOmadDeleteReportJob_(job, doc) {
   var messageId = String((job.payload && job.payload.messageId) || "");
   if (!messageId) return;
 
   if (job.payload.unlessActive === true) {
+    storageReadAgain_(doc);
     var active = readOmadTransactions_(doc);
     for (var i = 0; i < active.length; i++) {
       if (String(active[i].msgId || "") === messageId) return;

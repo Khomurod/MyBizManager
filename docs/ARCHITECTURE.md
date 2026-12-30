@@ -996,7 +996,7 @@ the end of the transaction it looks at the written row's group and queues what
 `11_report_jobs.gs` would have: `omad_transaction_report` while the group has
 an active row (with the message id its rows carry, so a correction edits), or
 `omad_transaction_delete_report` when the last one was retired (with
-`unlessActive`, so the worker checks again before deleting). A `Pending`
+`unlessActive`, so the worker reads the stored rows again before deleting). A `Pending`
 job for the group is not queued twice, and any fault is caught and logged, so
 the entry itself is never refused.
 

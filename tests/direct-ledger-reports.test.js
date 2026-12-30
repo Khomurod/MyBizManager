@@ -291,10 +291,11 @@ function ledgerRow(id, tenant, amount, group, messageId = '') {
 }
 
 /** The backend with these ledger rows and one job as the trigger writes it. */
-function worker(ledger, payload, fetch, type = 'omad_transaction_report') {
+function worker(ledger, payload, fetch, type = 'omad_transaction_report', storage) {
   const past = new Date(Date.now() - 60000).toISOString();
   return loadScript({
     fetch,
+    storage,
     properties: { TELEGRAM_BOT_TOKEN: '123456789:AAFakeTokenForTestsOnly_0123456789abcd', TELEGRAM_GROUP_CHAT_ID: GROUP_ID },
     sheets: {
       System_Config: [
@@ -409,4 +410,35 @@ test('a deletion the database queued is dropped once an active row carries the m
 test('and carried out when none does; one the app asked for is never second-guessed', () => {
   assert.deepStrictEqual(callsForDeletion('778', { messageId: '777', unlessActive: true }), ['deleteMessage']);
   assert.deepStrictEqual(callsForDeletion('777', { messageId: '777' }), ['deleteMessage']);
+});
+
+test('nor when the row took the message over while the same run was busy with an earlier report', () => {
+  // The run keeps each table it has read. The first job reads the ledger; the
+  // replacement is committed, and reported by another run, while that job's
+  // message is on its way; only then does this run reach the deletion.
+  const calls = [];
+  let database = null;
+  const gas = worker([ledgerRow('sql_1', "Do'kon A", 6000000, 'grp_first')],
+    { groupId: 'grp_first', baseId: 'sql_1', messageId: '' }, url => {
+      const method = String(url).split('/').pop();
+      calls.push(method);
+      if (method === 'sendMessage') {
+        const ledger = database.rows.omad_transactions_v2;
+        ledger.push(Object.assign({}, ledger[0], {
+          seq: ledger[0].seq + 1, id: 'sql_2', request_id: 'sql_2_req', entry_group_id: 'grp_replaced', telegram_msg_id: '777'
+        }));
+      }
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ ok: true, result: { message_id: 556 } }) };
+    }, 'omad_transaction_report', 'supabase');
+  database = gas.__supabase;
+  const jobs = database.rows.omad_job_queue;
+  jobs.push(Object.assign({}, jobs[0], {
+    seq: jobs[0].seq + 1, job_id: 'job_sql_2', related_id: 'grp_replaced',
+    type: 'omad_transaction_delete_report', payload_json: JSON.stringify({ messageId: '777', unlessActive: true })
+  }));
+
+  gas.runTimedJobs_();
+  assert.deepStrictEqual(calls, ['sendMessage'], 'the message of the active entry stays');
+  assert.deepStrictEqual(database.rows.omad_job_queue.map(job => job.status), ['Completed', 'Completed']);
+  assert.deepStrictEqual(database.rows.omad_transactions_v2.map(row => row.telegram_msg_id), ['556', '777']);
 });
