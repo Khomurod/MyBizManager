@@ -4595,13 +4595,18 @@ function buildOmadGroupReportMessage_(group, balances) {
   var rates = getOmadRates_();
   var first = group[0];
   var title = first.type === "Income" ? "🟢 YANGI KIRIM" : "🔴 YANGI CHIQIM";
-  var objectText = String(first.tenant || "").trim() || "Noma'lum";
   var period = transactionPeriod_(first);
   var periodText = formatPeriodLabel_(period) || "Noma'lum";
 
+  // A group written straight into the database can hold one transfer that paid
+  // two tenants' rents; the app itself never makes one. The total is for all of
+  // them, so all of them are named.
+  var objects = [];
   var transferLines = [];
   var total = 0;
   for (var i = 0; i < group.length; i++) {
+    var object = String(group[i].tenant || "").trim();
+    if (object && objects.indexOf(object) < 0) objects.push(object);
     // The value stored on the transaction, not today's rate.
     var valueUZS = transactionUZS_(group[i], rates);
     total += valueUZS;
@@ -4609,7 +4614,7 @@ function buildOmadGroupReportMessage_(group, balances) {
   }
 
   return (title +
-    "\n\n🏢 Obyekt: " + objectText +
+    "\n\n🏢 Obyekt: " + (objects.join(", ") || "Noma'lum") +
     "\n📅 Davr: " + periodText +
     "\n\n💸 O'tkazma:\n" + transferLines.join("\n") +
     "\nJami: " + formatUZS_(total) + " UZS" +
@@ -5161,7 +5166,14 @@ function runOmadTransactionReportJob_(doc, job) {
   var existingMessageId = String(job.payload.messageId || group[0].msgId || "");
 
   if (existingMessageId) {
-    editTelegramMessage_(chatId, existingMessageId, text);
+    try {
+      editTelegramMessage_(chatId, existingMessageId, text);
+    } catch (editError) {
+      // The message already says exactly this: the correction changed nothing
+      // the text shows (the payment method, say). Trying again could only get
+      // the same answer until the job is marked failed.
+      if (String(editError).indexOf("message is not modified") < 0) throw editError;
+    }
     applyMsgIdToGroup_(doc, group, existingMessageId);
     return;
   }

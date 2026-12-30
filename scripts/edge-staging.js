@@ -15,8 +15,9 @@
  *                  Script behind it here), a fresh admin key for this run,
  *                  the cron and webhook secrets made once;
  *   4. checks      reads, a write and its retry, sign-in, the lease freed,
- *                  a Telegram update, the timed jobs, the refusals; with how
- *                  long each took, in the log and on the run's summary page.
+ *                  an entry made with SQL and its queued report, a Telegram
+ *                  update, the timed jobs, the refusals; with how long each
+ *                  took, in the log and on the run's summary page.
  *
  *   SUPABASE_ACCESS_TOKEN  the GitHub secret of that name (the Management API)
  *
@@ -80,7 +81,8 @@ async function seed() {
   }
   const { stagingTables } = require('./staging-seed');
   const tables = stagingTables();
-  const statements = ['begin;'];
+  // Seeded rows are not news for a Telegram group (…_direct_ledger_reports.sql).
+  const statements = ['begin;', "set local mbm.ledger_reports = 'off';"];
   Object.keys(tables).forEach(table => {
     const rows = tables[table];
     if (!rows.length) return;
@@ -221,6 +223,25 @@ async function exercise({ adminKey, cronSecret, webhookSecret }) {
   check(leases === 0, 'no lease is left held (' + leases + ')');
   const after = await call('dashboard (after the write)', { body: { action: 'get_omad_data', scope: 'dashboard', sessionToken: session } });
   check(after.json && after.json.status === 'success', 'the dashboard reads after the write');
+
+  // An entry made with SQL, not through the app: ChatGPT's connection to the
+  // live project comes this same way. It must leave one report on the queue;
+  // the write above, made through the app, must have left none of these.
+  const direct = 'staging_sql_' + Date.now();
+  await sql('do $$ begin insert into public.omad_transactions_v2 (id, request_id, created_at, created_by, source, period, tenant, type, ' +
+    'amount, currency, rate_buy, rate_sell, rate_used, rate_type, amount_uzs, method, comment, entry_group_id) values (' +
+    [direct, direct + '_req'].map(literal).join(', ') + ", now(), 'staging', 'Web', " + literal(entry.period) + ', ' + literal(entry.tenant) +
+    ", 'Income', 1000, 'UZS', 12500, 12600, 1, 'none', 1000, 'Naqd', 'staging check (SQL)', " + literal('grp_' + direct) + '); end $$;');
+  const reports = await sql("select payload_json from public.omad_job_queue where job_id like 'job_sql_%' and type = 'omad_transaction_report' " +
+    'and related_id = ' + literal('grp_' + direct));
+  check(reports.length === 1 && JSON.parse(reports[0].payload_json).groupId === 'grp_' + direct,
+    'an entry made with SQL queues its group report (' + reports.length + ')');
+  const [{ n: doubled }] = await sql("select count(*)::int as n from public.omad_job_queue j join public.omad_transactions_v2 t " +
+    "on j.related_id in (t.id, t.entry_group_id) where j.job_id like 'job_sql_%' and t.request_id = " + literal(requestId));
+  check(doubled === 0, "and an entry made through the app does not queue a second one (" + doubled + ')');
+  // No group chat here to send it to: leave neither the job nor a live row.
+  await sql("begin; set local mbm.ledger_reports = 'off'; update public.omad_transactions_v2 set status = 'Cancelled', updated_at = now() where id = " +
+    literal(direct) + '; delete from public.omad_job_queue where related_id = ' + literal('grp_' + direct) + '; commit;');
 
   // Telegram.
   const update = await call('Telegram update', {

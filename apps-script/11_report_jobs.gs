@@ -82,7 +82,14 @@ function runOmadTransactionReportJob_(doc, job) {
   var existingMessageId = String(job.payload.messageId || group[0].msgId || "");
 
   if (existingMessageId) {
-    editTelegramMessage_(chatId, existingMessageId, text);
+    try {
+      editTelegramMessage_(chatId, existingMessageId, text);
+    } catch (editError) {
+      // The message already says exactly this: the correction changed nothing
+      // the text shows (the payment method, say). Trying again could only get
+      // the same answer until the job is marked failed.
+      if (String(editError).indexOf("message is not modified") < 0) throw editError;
+    }
     applyMsgIdToGroup_(doc, group, existingMessageId);
     return;
   }

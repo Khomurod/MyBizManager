@@ -321,6 +321,16 @@ The Edge function adds four, applied as the first step of
 
 They are inert until rows in `app_properties` give them something to do.
 
+`20261230130000_direct_ledger_reports.sql` adds the trigger that queues the
+group report for ledger rows written with SQL (ChatGPT, the SQL editor). It
+works from the moment it is applied, on new writes only, and needs no code
+deployed first. To take it away:
+`drop trigger omad_direct_ledger_report on public.omad_transactions_v2;`.
+Before inserting rows by hand that the group should not hear about (a restore,
+old entries), run `set local mbm.ledger_reports = 'off';` in the same
+transaction. The app's own import and restore go through the REST API and
+never fire it.
+
 ### Moving the data from Sheets (once)
 
 1. **Script Properties** (Apps Script → Project Settings): `SUPABASE_URL` =
