@@ -1023,8 +1023,9 @@ composes the message from data it already stored.
   leaves with the next five-minute tick. Rows that are not news (a restore, a
   seed, old entries): `set local mbm.ledger_reports = 'off';` first, in the
   same transaction.
-  A deletion queued this way carries `unlessActive`: the worker drops it if an
-  active row carries the message by then. It checks and deletes under the script
+  A deletion queued this way carries `unlessActive`: the worker drops it if by
+  then an active row carries the message, or is in the stored group of a row
+  that does (a replacement not stamped yet). It checks and deletes under the script
   lock, so no other run can claim the report of a replacement in between and
   edit a message about to go; other writers wait for that one Telegram call.
   The app's own deletions are done as asked, without the lock.

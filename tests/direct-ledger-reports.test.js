@@ -412,6 +412,28 @@ test('and carried out when none does; one the app asked for is never second-gues
   assert.deepStrictEqual(callsForDeletion('777', { messageId: '777' }), ['deleteMessage']);
 });
 
+/** A deletion of message 777 with a cancelled row that carried it and an active one that does not. */
+function callsForReplacement(group) {
+  const calls = [];
+  const retired = ledgerRow('sql_1', "Do'kon A", 6000000, group, '777');
+  retired[18] = 'Cancelled';
+  const gas = worker([retired, ledgerRow('sql_2', "Do'kon A", 6000000, group)], { messageId: '777', unlessActive: true },
+    telegramWithoutTheMessage(calls), 'omad_transaction_delete_report');
+  gas.runTimedJobs_();
+  assert.strictEqual(onlyJob(gas)[4], 'Completed');
+  return calls;
+}
+
+test('a replacement whose report is still running elsewhere keeps the message', () => {
+  // Claimed before this run took the lock: it may be editing 777 right now, and
+  // has not stamped it on its row yet.
+  assert.deepStrictEqual(callsForReplacement('grp_swap'), []);
+});
+
+test('rows without a group id are not taken for one group because their ids look alike', () => {
+  assert.deepStrictEqual(callsForReplacement(''), ['deleteMessage']);
+});
+
 test('nor when the row took the message over while the same run was busy with an earlier report', () => {
   // The run keeps each table it has read. The first job reads the ledger; the
   // replacement is committed, and reported by another run, while that job's

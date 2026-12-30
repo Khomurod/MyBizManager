@@ -5275,15 +5275,15 @@ function applyMsgIdToGroup_(doc, group, messageId) {
  *
  * A deletion the database queued (`unlessActive`, for rows retired with SQL) is
  * a conclusion, not an instruction: "nothing active is left behind this
- * message". A replacement may have taken the message over since, so it is
- * checked again here. The app's own deletions are done as asked.
+ * message". A replacement may have been stored since, so that is checked again
+ * here. The app's own deletions are done as asked.
  *
  * The check and the deletion are one step under the script lock, which also
  * makes the check read the stored rows and not what an earlier job of this run
- * read. No job can be claimed meanwhile, so the report of a replacement stored
- * after the check always runs after the deletion: it finds the message gone and
- * sends a new one. Without the lock another run could edit the message just
- * before it is deleted here, and the active entry would be left without one.
+ * read. A replacement stored before the check keeps the message, whether or not
+ * its report is already running elsewhere. One stored after it has a report
+ * nobody can claim until the lock is free, so that report finds the message
+ * gone and sends a new one. Either way an active entry keeps a report.
  */
 function runOmadDeleteReportJob_(job, doc) {
   var messageId = String((job.payload && job.payload.messageId) || "");
@@ -5297,14 +5297,31 @@ function runOmadDeleteReportJob_(job, doc) {
   var lock = appScriptLock_();
   lock.waitLock(20000);
   try {
-    var active = readOmadTransactions_(doc);
-    for (var i = 0; i < active.length; i++) {
-      if (String(active[i].msgId || "") === messageId) return;
-    }
-    deleteOmadGroupMessage_(messageId);
+    if (!ledgerMessageInUse_(doc, messageId)) deleteOmadGroupMessage_(messageId);
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Whether a group message stands for an active entry: one that carries its id,
+ * or one in the entry group of any row that does. The second is a replacement
+ * whose report has not stamped the message on it yet; the trigger gives a
+ * report the message of any row of its group, so the same is looked at here.
+ */
+function ledgerMessageInUse_(doc, messageId) {
+  var rows = readLedgerRows_(doc);
+  var groups = {};
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (rows[i].msgId === messageId && rows[i].groupStored) groups[rows[i].groupId] = true;
+  }
+  for (i = 0; i < rows.length; i++) {
+    if (rows[i].status !== TX_STATUS_ACTIVE) continue;
+    if (rows[i].msgId === messageId) return true;
+    if (rows[i].groupStored && groups[rows[i].groupId] === true) return true;
+  }
+  return false;
 }
 
 function deleteOmadGroupMessage_(messageId) {
@@ -7973,6 +7990,9 @@ function ledgerRowToTransaction_(row, rowNumber) {
     // deterministic derivation the legacy sheet uses, so grouping is
     // consistent across both schemas and across the migration.
     groupId: String(row[22] || "").trim() || legacyEntryGroupId_(row[0]),
+    // The derived id also puts unrelated rows together ("sql_1", "sql_2"), so a
+    // reader that needs the grouping the data asserts can tell the two apart.
+    groupStored: !!String(row[22] || "").trim(),
     entryKind: normalizeEntryKind_(row[23])
   };
 }

@@ -21,9 +21,9 @@
 --
 -- Which message a job names is a best guess from the group's rows. The worker
 -- settles it when it runs: an edit of a message that is gone sends a new one,
--- and a deletion queued here is dropped if an active row carries the message by
--- then (`unlessActive`), so a cancellation in one script and its replacement in
--- the next never leave a live entry without its report.
+-- and a deletion queued here is dropped if the message stands for an active
+-- entry by then (`unlessActive`), so a cancellation in one script and its
+-- replacement in the next never leave a live entry without its report.
 --
 -- To write rows without a report (a restore, a seed, an import of old entries),
 -- in the same transaction first:   set local mbm.ledger_reports = 'off';
