@@ -1011,7 +1011,7 @@ composes the message from data it already stored.
   `omad_transaction_delete_report`, `cafe_close_day_report`, `task_notify`,
   `task_reminder`, `task_update_message`, `task_proof_prompt`.
 - **A ledger row written with SQL is reported too.** The trigger
-  `omad_direct_ledger_report` (`supabase/migrations/20261230130000_direct_ledger_reports.sql`)
+  `omad_direct_ledger_report` (`supabase/migrations/20261230150000_report_direct_ledger_writes.sql`)
   queues the same jobs the app would, for every write that did not come
   through the REST API (`session_user <> 'authenticator'`; both runtimes of
   the app use REST and queue their own): one `omad_transaction_report` per
@@ -1023,9 +1023,13 @@ composes the message from data it already stored.
   leaves with the next five-minute tick. Rows that are not news (a restore, a
   seed, old entries): `set local mbm.ledger_reports = 'off';` first, in the
   same transaction.
-- **Editing a report into the text it already has counts as done.** Telegram
-  answers "message is not modified" when a correction changed nothing the text
-  shows (the payment method); the job completes instead of failing five times.
+  A deletion queued this way carries `unlessActive`: the worker drops it if an
+  active row carries the message by then. The app's own deletions are done as
+  asked.
+- **An edit Telegram can never accept is settled, not retried.** "Message is not
+  modified" (the correction changed nothing the text shows, the payment method
+  say) counts as done; "message to edit not found" (it was deleted) sends the
+  report as a new message, so an entry that counts is never left without one.
 - **A job is deduplicated on the keys its enqueuer supplied**, plus its type and
   related id — not on the whole stored payload. A running job's payload *grows*:
   `markJobDelivered_` writes what came back on to the same row so a retry after
@@ -1776,7 +1780,7 @@ and trigger rows on **2026-11-13** (Supabase edge logs and `system_config`):
 | Store | **Supabase** since 2026-11-02 20:34 UTC (`Omad_Storage_Cutover_At`); project `mybizmanager`, region us-east-1. The spreadsheet holds the pre-move copy |
 | Edge function | **answers nothing itself yet** (rechecked 2026-12-30). On the live project it is deployed, its four migrations are applied (2026-11-16) and it forwards every request to Apps Script: the settings are still in Script Properties until the owner presses "Sozlamalarni bazaga" (Tizim → Supabase). On the test project `mybizmanager-staging` it serves everything, verified there end to end by CI on synthetic data (`scripts/edge-staging.js`): reads 0.15–0.25 s, a write 0.35 s, sign-in 0.45 s as measured from a US runner, cold boot 25 ms, `pg_cron` → function every 5 minutes answering 200. The rollout runbook is in `docs/DEPLOYMENT.md` |
 | Voice entry | **live** since 2026-11-30 (PR #59, merged 07:48 UTC, deployed 07:53 UTC). Both keys are entered: "Tekshirish" answered "Claude API ishlayapti" (2026-11-30), and the first real voice message (11:34 UTC) reached Gemini, which answered 503 "high demand" for `gemini-3.8-flash`; the owner reports `gemini-3.5-flash`, set by hand, gave the same. A recording has not yet been heard end to end |
-| Reports for entries made with SQL | `20261230130000_direct_ledger_reports.sql` works only once it is applied to the live project, which a merge does not do (`migrate-production`, `docs/DEPLOYMENT.md`). Until then an entry made through ChatGPT reaches the ledger and not the group. Entries made before it are not reported afterwards |
+| Reports for entries made with SQL | `20261230150000_report_direct_ledger_writes.sql` works only once it is applied to the live project, which a merge does not do (`migrate-production`, `docs/DEPLOYMENT.md`). Until then an entry made through ChatGPT reaches the ledger and not the group. Entries made before it are not reported afterwards |
 
 Account records and the session-signing secret are live Script Properties, not
 repository state, so this document does not claim whether a one-time password

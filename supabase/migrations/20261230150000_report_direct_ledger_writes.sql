@@ -19,26 +19,34 @@
 -- an order nobody promised, and what matters is the state they leave. If the
 -- transaction is rolled back there is no job either.
 --
+-- Which message a job names is a best guess from the group's rows. The worker
+-- settles it when it runs: an edit of a message that is gone sends a new one,
+-- and a deletion queued here is dropped if an active row carries the message by
+-- then (`unlessActive`), so a cancellation in one script and its replacement in
+-- the next never leave a live entry without its report.
+--
 -- To write rows without a report (a restore, a seed, an import of old entries),
 -- in the same transaction first:   set local mbm.ledger_reports = 'off';
 
 create or replace function public.mbm_queue_direct_ledger_report() returns trigger
 language plpgsql set search_path = '' as $$
 declare
-  related text := coalesce(nullif(new.entry_group_id, ''), new.id);
+  grp text;
+  related text;
   live bigint;
-  live_msg text;
-  any_msg text;
+  msg text;
 begin
-  -- The message to edit is the one the live rows carry, or else the one of the
-  -- rows they replaced. A cancelled row's message is not one: it was deleted.
+  -- The group as it is now: an empty one may have been filled in after the
+  -- statement this event was recorded for.
+  select t.entry_group_id into grp from public.omad_transactions_v2 t where t.id = new.id;
+  related := coalesce(nullif(grp, ''), new.id);
+
   select count(*) filter (where t.status = 'Active'),
          (array_agg(t.telegram_msg_id order by (t.status = 'Active') desc, t.seq desc)
-           filter (where t.telegram_msg_id <> '' and t.status in ('Active', 'Corrected')))[1],
-         (array_agg(t.telegram_msg_id order by t.seq desc) filter (where t.telegram_msg_id <> ''))[1]
-    into live, live_msg, any_msg
+           filter (where t.telegram_msg_id <> ''))[1]
+    into live, msg
     from public.omad_transactions_v2 t
-    where t.id = new.id or (new.entry_group_id <> '' and t.entry_group_id = new.entry_group_id);
+    where t.id = new.id or (grp <> '' and t.entry_group_id = grp);
 
   if live > 0 then
     -- One report per group however many of its rows were written.
@@ -48,15 +56,15 @@ begin
     ) then
       insert into public.omad_job_queue (job_id, related_id, type, payload_json, status, next_attempt_at)
       values ('job_sql_' || replace(gen_random_uuid()::text, '-', ''), related, 'omad_transaction_report',
-        jsonb_build_object('groupId', new.entry_group_id, 'baseId', new.id, 'messageId', coalesce(live_msg, ''))::text,
+        jsonb_build_object('groupId', grp, 'baseId', new.id, 'messageId', coalesce(msg, ''))::text,
         'Pending', now());
     end if;
 
-  elsif any_msg is not null
+  elsif msg is not null
     -- Not a message that a replacement in another group now stands behind.
     and not exists (
       select 1 from public.omad_transactions_v2 t
-      where t.telegram_msg_id = any_msg and t.status = 'Active'
+      where t.telegram_msg_id = msg and t.status = 'Active'
     )
     and not exists (
       select 1 from public.omad_job_queue j
@@ -64,20 +72,27 @@ begin
     ) then
     insert into public.omad_job_queue (job_id, related_id, type, payload_json, status, next_attempt_at)
     values ('job_sql_' || replace(gen_random_uuid()::text, '-', ''), related, 'omad_transaction_delete_report',
-      jsonb_build_object('messageId', any_msg)::text, 'Pending', now());
+      jsonb_build_object('messageId', msg, 'unlessActive', true)::text, 'Pending', now());
   end if;
   return null;
 
 exception when others then
   -- A report never stands in the way of a financial write. The row is stored;
-  -- what went wrong with its report is on the debug log.
-  insert into public.telegram_debug_log (event, details)
-  values ('direct_ledger_report_not_queued', jsonb_build_object('id', new.id, 'error', sqlerrm)::text);
+  -- what went wrong with its report is on the debug log, or, if that cannot be
+  -- written either, in the database's own.
+  begin
+    insert into public.telegram_debug_log (event, details)
+    values ('direct_ledger_report_not_queued', jsonb_build_object('id', new.id, 'error', sqlerrm)::text);
+  exception when others then
+    raise warning 'mbm_queue_direct_ledger_report: % not reported: %', new.id, sqlerrm;
+  end;
   return null;
 end $$;
 
 revoke execute on function public.mbm_queue_direct_ledger_report() from public, anon, authenticated;
 
+-- The test project had a first version of this trigger.
+drop trigger if exists omad_direct_ledger_report on public.omad_transactions_v2;
 create constraint trigger omad_direct_ledger_report
   after insert or update of status on public.omad_transactions_v2
   deferrable initially deferred

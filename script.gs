@@ -5074,7 +5074,7 @@ function buildJobQueueStatus_(doc) {
 
 function runJob_(doc, job) {
   if (job.type === "omad_transaction_report") return runOmadTransactionReportJob_(doc, job);
-  if (job.type === "omad_transaction_delete_report") return runOmadDeleteReportJob_(job);
+  if (job.type === "omad_transaction_delete_report") return runOmadDeleteReportJob_(job, doc);
   if (job.type === "cafe_close_day_report") return runCafeCloseDayReportJob_(job);
   if (isTaskJobType_(job.type)) return runTaskJob_(doc, job);
   throw new Error("Unknown job type: " + job.type);
@@ -5166,16 +5166,21 @@ function runOmadTransactionReportJob_(doc, job) {
   var existingMessageId = String(job.payload.messageId || group[0].msgId || "");
 
   if (existingMessageId) {
+    var gone = false;
     try {
       editTelegramMessage_(chatId, existingMessageId, text);
     } catch (editError) {
-      // The message already says exactly this: the correction changed nothing
-      // the text shows (the payment method, say). Trying again could only get
-      // the same answer until the job is marked failed.
-      if (String(editError).indexOf("message is not modified") < 0) throw editError;
+      // Two answers that trying again can never change. "Not modified": the
+      // message already says exactly this, because the correction changed
+      // nothing the text shows (the payment method, say). "Not found": it was
+      // deleted, so an entry that counts would be left without a report.
+      gone = String(editError).indexOf("message to edit not found") >= 0;
+      if (!gone && String(editError).indexOf("message is not modified") < 0) throw editError;
     }
-    applyMsgIdToGroup_(doc, group, existingMessageId);
-    return;
+    if (!gone) {
+      applyMsgIdToGroup_(doc, group, existingMessageId);
+      return;
+    }
   }
 
   var response = sendTelegramMessage_(chatId, text);
@@ -5267,10 +5272,22 @@ function applyMsgIdToGroup_(doc, group, messageId) {
  * if the message is already gone the job has nothing left to do and is done.
  * Retrying that forever only produced a permanently failed queue entry, which
  * is what happened when one deletion was requested twice.
+ *
+ * A deletion the database queued (`unlessActive`, for rows retired with SQL) is
+ * a conclusion, not an instruction: "nothing active is left behind this
+ * message". A replacement may have taken the message over since, so it is
+ * checked again here. The app's own deletions are done as asked.
  */
-function runOmadDeleteReportJob_(job) {
+function runOmadDeleteReportJob_(job, doc) {
   var messageId = String((job.payload && job.payload.messageId) || "");
   if (!messageId) return;
+
+  if (job.payload.unlessActive === true) {
+    var active = readOmadTransactions_(doc);
+    for (var i = 0; i < active.length; i++) {
+      if (String(active[i].msgId || "") === messageId) return;
+    }
+  }
 
   var chatId = getOmadGroupChatId_();
   if (!chatId) throw new Error("Telegram guruh ID o'rnatilmagan.");

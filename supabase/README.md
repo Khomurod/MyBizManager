@@ -19,7 +19,7 @@ function that serves the same API next to it. Project `mybizmanager`
   moves `pg_net` out of `public` where that file's first version put it;
   `20261116150000_lease_fencing.sql` makes `mbm_lock` wait without holding
   the lease row and adds the `fence` op to `mbm_apply`.
-  `20261230130000_direct_ledger_reports.sql` queues the Telegram group report
+  `20261230150000_report_direct_ledger_writes.sql` queues the Telegram group report
   for ledger rows written with SQL instead of through the app.
 - `functions/api/` — the Edge function. `index.ts` is the entry point;
   `lib/` holds the routing, the replay executor and the Apps Script service

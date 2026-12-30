@@ -5,7 +5,8 @@
  * Telegram group: the owner records rents through ChatGPT, which is connected
  * to the Supabase project and inserts ledger rows itself.
  *
- *   1. the trigger of supabase/migrations/*_direct_ledger_reports.sql, on a real
+ *   1. the trigger of supabase/migrations/*_report_direct_ledger_writes.sql, on a
+ *      real
  *      PostgreSQL server started for this file. The in-memory database of the
  *      other tests stands for the REST API, where the trigger never fires;
  *   2. what the worker makes of the jobs that trigger queues.
@@ -174,7 +175,7 @@ test('an entry moved to a new group takes the old message away and sends its own
   deliver('grp_move_old', '902');
   db.sql('begin;' + retire('move_old', 'Corrected') + insertRow('move_new', { related_id: 'move_old' }) + 'commit;');
   assert.deepStrictEqual(jobsFor('grp_move_old').slice(1).map(job => [job.type, job.payload]),
-    [['omad_transaction_delete_report', { messageId: '902' }]]);
+    [['omad_transaction_delete_report', { messageId: '902', unlessActive: true }]]);
   assert.deepStrictEqual(jobsFor('grp_move_new').map(job => job.payload.messageId), ['']);
 });
 
@@ -191,7 +192,7 @@ test('a cancelled entry has its message deleted; one never reported has nothing 
   deliver('grp_gone', '904');
   db.sql(retire('gone', 'Cancelled'));
   assert.deepStrictEqual(jobsFor('grp_gone').slice(1).map(job => [job.type, job.payload]),
-    [['omad_transaction_delete_report', { messageId: '904' }]]);
+    [['omad_transaction_delete_report', { messageId: '904', unlessActive: true }]]);
 
   db.sql('set mbm.ledger_reports = \'off\';' + insertRow('silent'));
   const before = jobCount();
@@ -199,12 +200,20 @@ test('a cancelled entry has its message deleted; one never reported has nothing 
   assert.strictEqual(jobCount(), before);
 });
 
-test('an entry added again after its group was cancelled is a new message, not an edit of a deleted one', withDatabase, () => {
-  db.sql(insertRow('again_1', { entry_group_id: 'grp_again' }));
-  deliver('grp_again', '905');
-  db.sql(retire('again_1', 'Cancelled'));
-  db.sql(insertRow('again_2', { entry_group_id: 'grp_again' }));
-  assert.deepStrictEqual(jobsFor('grp_again').map(job => job.payload.messageId), ['', '905', '']);
+test('cancelling a row and adding its replacement in one script edits the message', withDatabase, () => {
+  db.sql(insertRow('swap_1', { entry_group_id: 'grp_swap' }));
+  deliver('grp_swap', '905');
+  db.sql('begin;' + retire('swap_1', 'Cancelled') + insertRow('swap_2', { entry_group_id: 'grp_swap' }) + 'commit;');
+  assert.deepStrictEqual(jobsFor('grp_swap').map(job => [job.type, job.payload.messageId]),
+    [['omad_transaction_report', ''], ['omad_transaction_report', '905']]);
+});
+
+test('a group id filled in later in the same script is the one the report goes by', withDatabase, () => {
+  db.sql('begin;' + insertRow('late_b', { entry_group_id: 'grp_late' }) + insertRow('late_a', { entry_group_id: '' }) +
+    "update public.omad_transactions_v2 set entry_group_id = 'grp_late' where id = 'late_a'; commit;");
+  assert.strictEqual(jobsFor('grp_late').length, 1);
+  assert.strictEqual(jobsFor('grp_late')[0].payload.groupId, 'grp_late');
+  assert.deepStrictEqual(jobsFor('late_a'), []);
 });
 
 test("the app's own writes queue nothing here: it reports them itself", withDatabase, () => {
@@ -252,6 +261,16 @@ test('a report that cannot be queued never stops the entry, and is on the debug 
   assert.strictEqual(JSON.parse(entry.details).id, 'still_saved');
 });
 
+test('not even when the debug log cannot be written either', withDatabase, () => {
+  db.sql('alter table public.omad_job_queue rename to omad_job_queue_away; alter table public.telegram_debug_log rename to telegram_debug_log_away;');
+  try {
+    db.sql(insertRow('saved_anyway'));
+  } finally {
+    db.sql('alter table public.omad_job_queue_away rename to omad_job_queue; alter table public.telegram_debug_log_away rename to telegram_debug_log;');
+  }
+  assert.strictEqual(db.sql("select count(*) from public.omad_transactions_v2 where id = 'saved_anyway'"), '1');
+});
+
 // ------------------------------------------------------------ 2. the worker
 
 const GROUP_ID = '-1001234567890';
@@ -272,7 +291,7 @@ function ledgerRow(id, tenant, amount, group, messageId = '') {
 }
 
 /** The backend with these ledger rows and one job as the trigger writes it. */
-function worker(ledger, payload, fetch) {
+function worker(ledger, payload, fetch, type = 'omad_transaction_report') {
   const past = new Date(Date.now() - 60000).toISOString();
   return loadScript({
     fetch,
@@ -288,7 +307,7 @@ function worker(ledger, payload, fetch) {
       ],
       Omad_Transactions_V2: [LEDGER_HEADER].concat(ledger),
       Omad_Job_Queue: [JOB_HEADER,
-        ['job_sql_1', payload.groupId, 'omad_transaction_report', JSON.stringify(payload), 'Pending', 0, past, '', past, '']]
+        ['job_sql_1', payload.groupId || 'grp_x', type, JSON.stringify(payload), 'Pending', 0, past, '', past, '']]
     }
   });
 }
@@ -350,4 +369,44 @@ test('any other refusal of an edit is still retried', () => {
   gas.runTimedJobs_();
   assert.strictEqual(onlyJob(gas)[4], 'Pending');
   assert.strictEqual(Number(onlyJob(gas)[5]), 1);
+});
+
+/** Telegram where every edit finds its message gone and everything else works. */
+function telegramWithoutTheMessage(calls) {
+  return url => {
+    const method = String(url).split('/').pop();
+    calls.push(method);
+    return method === 'editMessageText'
+      ? { getResponseCode: () => 400, getContentText: () => JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: message to edit not found' }) }
+      : { getResponseCode: () => 200, getContentText: () => JSON.stringify({ ok: true, result: { message_id: 556 } }) };
+  };
+}
+
+test('an entry whose message was deleted gets a new one', () => {
+  const calls = [];
+  const gas = worker([ledgerRow('sql_1', "Do'kon A", 6000000, 'grp_lost', '777')],
+    { groupId: 'grp_lost', baseId: 'sql_1', messageId: '777' }, telegramWithoutTheMessage(calls));
+  gas.runTimedJobs_();
+  assert.deepStrictEqual(calls, ['editMessageText', 'sendMessage']);
+  assert.strictEqual(onlyJob(gas)[4], 'Completed');
+  assert.deepStrictEqual(messageIds(gas), ['556']);
+});
+
+/** Runs one deletion job against one active row; what was asked of Telegram. */
+function callsForDeletion(rowMessageId, payload) {
+  const calls = [];
+  const gas = worker([ledgerRow('sql_2', "Do'kon A", 6000000, 'grp_live', rowMessageId)], payload,
+    telegramWithoutTheMessage(calls), 'omad_transaction_delete_report');
+  gas.runTimedJobs_();
+  assert.strictEqual(onlyJob(gas)[4], 'Completed');
+  return calls;
+}
+
+test('a deletion the database queued is dropped once an active row carries the message', () => {
+  assert.deepStrictEqual(callsForDeletion('777', { messageId: '777', unlessActive: true }), []);
+});
+
+test('and carried out when none does; one the app asked for is never second-guessed', () => {
+  assert.deepStrictEqual(callsForDeletion('778', { messageId: '777', unlessActive: true }), ['deleteMessage']);
+  assert.deepStrictEqual(callsForDeletion('777', { messageId: '777' }), ['deleteMessage']);
 });

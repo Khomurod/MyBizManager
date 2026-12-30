@@ -81,7 +81,7 @@ async function seed() {
   }
   const { stagingTables } = require('./staging-seed');
   const tables = stagingTables();
-  // Seeded rows are not news for a Telegram group (…_direct_ledger_reports.sql).
+  // Seeded rows are not news for a Telegram group (…_report_direct_ledger_writes.sql).
   const statements = ['begin;', "set local mbm.ledger_reports = 'off';"];
   Object.keys(tables).forEach(table => {
     const rows = tables[table];

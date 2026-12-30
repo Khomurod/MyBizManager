@@ -321,7 +321,7 @@ The Edge function adds four, applied as the first step of
 
 They are inert until rows in `app_properties` give them something to do.
 
-`20261230130000_direct_ledger_reports.sql` adds the trigger that queues the
+`20261230150000_report_direct_ledger_writes.sql` adds the trigger that queues the
 group report for ledger rows written with SQL (ChatGPT, the SQL editor). It
 works from the moment it is applied, on new writes only, and needs no code
 deployed first. To take it away:

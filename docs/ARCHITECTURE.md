@@ -989,13 +989,14 @@ methods, statuses, priorities, date keys and clock times. RLS is enabled on
 every table with no policies and `anon`/`authenticated` have no grants.
 
 One more trigger adds work rather than refusing it. `omad_direct_ledger_report`
-(`20261230130000_direct_ledger_reports.sql`) is a deferred constraint trigger
+(`20261230150000_report_direct_ledger_writes.sql`) is a deferred constraint trigger
 on the ledger that fires only for writes made with SQL: its `WHEN` leaves out
 sessions logged in as `authenticator`, which is every request of the app. At
 the end of the transaction it looks at the written row's group and queues what
 `11_report_jobs.gs` would have: `omad_transaction_report` while the group has
 an active row (with the message id its rows carry, so a correction edits), or
-`omad_transaction_delete_report` when the last one was retired. A `Pending`
+`omad_transaction_delete_report` when the last one was retired (with
+`unlessActive`, so the worker checks again before deleting). A `Pending`
 job for the group is not queued twice, and any fault is caught and logged, so
 the entry itself is never refused.
 

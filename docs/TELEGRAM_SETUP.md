@@ -155,7 +155,7 @@ Eski token shu zahoti ishlamay qoladi. Ilova kodini o'zgartirish shart emas.
   yuboriladi.
 - Bazaga **to'g'ridan-to'g'ri SQL bilan** (masalan, ChatGPT orqali) kiritilgan
   yozuvlar ham guruhga yuboriladi: vazifani bazaning o'zi navbatga qo'yadi
-  (`20261230130000_direct_ledger_reports.sql`), xabar 5 daqiqa ichida boradi.
+  (`20261230150000_report_direct_ledger_writes.sql`), xabar 5 daqiqa ichida boradi.
 - Tashqaridan chaqiriladigan Telegram amallari (`save_telegram_settings`,
   `test_telegram_connection`, `send_telegram_test_message`,
   `configure_telegram_webhook`) **admin kaliti**, **so'rov chastotasi
