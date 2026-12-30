@@ -465,54 +465,96 @@ test('nor when the row took the message over while the same run was busy with an
   assert.deepStrictEqual(database.rows.omad_transactions_v2.map(row => row.telegram_msg_id), ['556', '777']);
 });
 
-test('no other run can report the replacement between the check and the deletion', () => {
-  // The group's chat, and the moment the deletion is on its way: a replacement
-  // is committed with its report job, and another run tries to work it off.
-  const chat = new Set(['777']);
+/** A group chat that knows which messages it has; `beforeDelete` runs while a deletion is on its way. */
+function groupChat(messages, beforeDelete) {
+  const chat = new Set(messages);
   const answer = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
-  const gone = answer(400, { ok: false, error_code: 400, description: 'Bad Request: message to edit not found' });
+  const fetch = (url, params) => {
+    const method = String(url).split('/').pop();
+    const id = String(JSON.parse(params.payload).message_id);
+    if (method === 'deleteMessage') {
+      beforeDelete(chat);
+      chat.delete(id);
+      return answer(200, { ok: true, result: true });
+    }
+    if (method === 'editMessageText') {
+      return chat.has(id) ? answer(200, { ok: true, result: { message_id: Number(id) } })
+        : answer(400, { ok: false, error_code: 400, description: 'Bad Request: message to edit not found' });
+    }
+    chat.add('778');
+    return answer(200, { ok: true, result: { message_id: 778 } });
+  };
+  return { chat, fetch };
+}
+
+/** The database with a cancelled row that carried message 777 and the deletion queued for it. */
+function deletionOf777(fetch) {
+  const retired = ledgerRow('sql_1', "Do'kon A", 6000000, 'grp_gone', '777');
+  retired[18] = 'Cancelled';
+  const gas = worker([retired], { messageId: '777', unlessActive: true }, fetch, 'omad_transaction_delete_report', 'supabase');
+  return { gas, database: gas.__supabase };
+}
+
+/** Commits a replacement in the group together with its report job, as the trigger does. */
+function commitReplacement(database, jobStatus) {
+  const [retired] = database.rows.omad_transactions_v2;
+  const [deletion] = database.rows.omad_job_queue;
+  const row = Object.assign({}, retired, { seq: retired.seq + 1, id: 'sql_2', request_id: 'sql_2_req', status: 'Active', telegram_msg_id: '' });
+  const report = Object.assign({}, deletion, {
+    seq: deletion.seq + 1, job_id: 'job_sql_2', type: 'omad_transaction_report', status: jobStatus, next_attempt_at: new Date().toISOString(),
+    payload_json: JSON.stringify({ groupId: 'grp_gone', baseId: 'sql_2', messageId: '777' })
+  });
+  database.rows.omad_transactions_v2.push(row);
+  database.rows.omad_job_queue.push(report);
+  return { row, report };
+}
+
+test('a report another run claimed before the deletion took the lock keeps its message', () => {
+  // The other run edits at the worst moment there is: while the deletion is on
+  // its way, or, when nothing is deleted, once this run is over.
+  let replacement = null;
+  const otherRunFinishes = chat => {
+    if (replacement.report.status === 'Completed') return;
+    assert.ok(chat.has('777'), 'the message is there to be edited');
+    replacement.row.telegram_msg_id = '777';
+    replacement.report.status = 'Completed';
+  };
+  const { chat, fetch } = groupChat(['777'], otherRunFinishes);
+  const { gas, database } = deletionOf777(fetch);
+  replacement = commitReplacement(database, 'Processing');
+
+  gas.runTimedJobs_();
+  otherRunFinishes(chat);
+  gas.runTimedJobs_();
+  assert.deepStrictEqual(database.rows.omad_job_queue.map(job => job.status), ['Completed', 'Completed']);
+  assert.deepStrictEqual(Array.from(chat), ['777']);
+  assert.strictEqual(database.rows.omad_transactions_v2[1].telegram_msg_id, '777', 'the active entry has the message that is in the chat');
+});
+
+test('no other run can report the replacement between the check and the deletion', () => {
   let database = null;
   let otherRunGotIn = null;
-
   const rpc = (name, args) => JSON.parse(database.handle(database.url + '/rest/v1/rpc/' + name, {
     method: 'post', headers: { apikey: database.key, 'Content-Type': 'application/json' }, payload: JSON.stringify(args)
   }).getContentText() || 'null');
 
-  const replaceMeanwhile = () => {
-    const ledger = database.rows.omad_transactions_v2;
-    const replacement = Object.assign({}, ledger[0], { seq: ledger[0].seq + 1, id: 'sql_2', request_id: 'sql_2_req', status: 'Active', telegram_msg_id: '' });
-    ledger.push(replacement);
-    const report = Object.assign({}, database.rows.omad_job_queue[0], {
-      seq: database.rows.omad_job_queue[0].seq + 1, job_id: 'job_sql_2', type: 'omad_transaction_report', status: 'Pending',
-      payload_json: JSON.stringify({ groupId: 'grp_gone', baseId: 'sql_2', messageId: '777' })
-    });
-    database.rows.omad_job_queue.push(report);
+  // The replacement is committed while the deletion is on its way, and another
+  // run tries to work its report off.
+  const { chat, fetch } = groupChat(['777'], () => {
+    if (otherRunGotIn !== null) return;
+    const { row, report } = commitReplacement(database, 'Pending');
     // What a claim starts with (claimDueJobs_).
     otherRunGotIn = rpc('mbm_lock', { p_owner: 'x_other_run', p_ttl_ms: 90000, p_wait_ms: 0 }).acquired === true;
     if (!otherRunGotIn) return;
-    replacement.telegram_msg_id = '777';
+    row.telegram_msg_id = '777';
     report.status = 'Completed';
     rpc('mbm_unlock', { p_owner: 'x_other_run' });
-  };
+  });
+  const started = deletionOf777(fetch);
+  database = started.database;
 
-  const retired = ledgerRow('sql_1', "Do'kon A", 6000000, 'grp_gone', '777');
-  retired[18] = 'Cancelled';
-  const gas = worker([retired], { messageId: '777', unlessActive: true }, (url, params) => {
-    const method = String(url).split('/').pop();
-    const body = JSON.parse(params.payload);
-    if (method === 'deleteMessage') {
-      if (otherRunGotIn === null) replaceMeanwhile();
-      chat.delete(String(body.message_id));
-      return answer(200, { ok: true, result: true });
-    }
-    if (method === 'editMessageText') return chat.has(String(body.message_id)) ? answer(200, { ok: true, result: { message_id: Number(body.message_id) } }) : gone;
-    chat.add('778');
-    return answer(200, { ok: true, result: { message_id: 778 } });
-  }, 'omad_transaction_delete_report', 'supabase');
-  database = gas.__supabase;
-
-  gas.runTimedJobs_();
-  gas.runTimedJobs_();
+  started.gas.runTimedJobs_();
+  started.gas.runTimedJobs_();
   assert.strictEqual(otherRunGotIn, false, 'the other run has to wait');
   assert.deepStrictEqual(database.rows.omad_job_queue.map(job => job.status), ['Completed', 'Completed']);
   assert.deepStrictEqual(Array.from(chat), ['778']);
