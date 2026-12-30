@@ -7,8 +7,10 @@
  * columns, NOT NULL rules, defaults, CHECK constraints and unique indexes the
  * tests run against are the ones that are live -- a column the storage layer
  * names but the schema does not have is an error here exactly as it is in
- * production. The two triggers the schema defines (the ledger's append-only
- * guard and the audit log's) are reproduced by hand below.
+ * production. The two triggers that guard rows (the ledger's append-only guard
+ * and the audit log's) are reproduced by hand below. The third, which queues a
+ * report for a ledger row written with SQL, never fires for a REST request and
+ * is tested on a real server (tests/direct-ledger-reports.test.js).
  *
  * Only the slice of PostgREST the storage layer uses is implemented: select
  * with eq/neq/gt/gte/lt/lte/is/in filters, order, offset, limit,

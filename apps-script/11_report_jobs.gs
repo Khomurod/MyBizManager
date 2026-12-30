@@ -82,9 +82,21 @@ function runOmadTransactionReportJob_(doc, job) {
   var existingMessageId = String(job.payload.messageId || group[0].msgId || "");
 
   if (existingMessageId) {
-    editTelegramMessage_(chatId, existingMessageId, text);
-    applyMsgIdToGroup_(doc, group, existingMessageId);
-    return;
+    var gone = false;
+    try {
+      editTelegramMessage_(chatId, existingMessageId, text);
+    } catch (editError) {
+      // Two answers that trying again can never change. "Not modified": the
+      // message already says exactly this, because the correction changed
+      // nothing the text shows (the payment method, say). "Not found": it was
+      // deleted, so an entry that counts would be left without a report.
+      gone = String(editError).indexOf("message to edit not found") >= 0;
+      if (!gone && String(editError).indexOf("message is not modified") < 0) throw editError;
+    }
+    if (!gone) {
+      applyMsgIdToGroup_(doc, group, existingMessageId);
+      return;
+    }
   }
 
   var response = sendTelegramMessage_(chatId, text);
@@ -176,11 +188,59 @@ function applyMsgIdToGroup_(doc, group, messageId) {
  * if the message is already gone the job has nothing left to do and is done.
  * Retrying that forever only produced a permanently failed queue entry, which
  * is what happened when one deletion was requested twice.
+ *
+ * A deletion the database queued (`unlessActive`, for rows retired with SQL) is
+ * a conclusion, not an instruction: "nothing active is left behind this
+ * message". A replacement may have been stored since, so that is checked again
+ * here. The app's own deletions are done as asked.
+ *
+ * The check and the deletion are one step under the script lock, which also
+ * makes the check read the stored rows and not what an earlier job of this run
+ * read. A replacement stored before the check keeps the message, whether or not
+ * its report is already running elsewhere. One stored after it has a report
+ * nobody can claim until the lock is free, so that report finds the message
+ * gone and sends a new one. Either way an active entry keeps a report.
  */
-function runOmadDeleteReportJob_(job) {
+function runOmadDeleteReportJob_(job, doc) {
   var messageId = String((job.payload && job.payload.messageId) || "");
   if (!messageId) return;
 
+  if (job.payload.unlessActive !== true) {
+    deleteOmadGroupMessage_(messageId);
+    return;
+  }
+
+  var lock = appScriptLock_();
+  lock.waitLock(20000);
+  try {
+    if (!ledgerMessageInUse_(doc, messageId)) deleteOmadGroupMessage_(messageId);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Whether a group message stands for an active entry: one that carries its id,
+ * or one in the entry group of any row that does. The second is a replacement
+ * whose report has not stamped the message on it yet; the trigger gives a
+ * report the message of any row of its group, so the same is looked at here.
+ */
+function ledgerMessageInUse_(doc, messageId) {
+  var rows = readLedgerRows_(doc);
+  var groups = {};
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (rows[i].msgId === messageId && rows[i].groupStored) groups[rows[i].groupId] = true;
+  }
+  for (i = 0; i < rows.length; i++) {
+    if (rows[i].status !== TX_STATUS_ACTIVE) continue;
+    if (rows[i].msgId === messageId) return true;
+    if (rows[i].groupStored && groups[rows[i].groupId] === true) return true;
+  }
+  return false;
+}
+
+function deleteOmadGroupMessage_(messageId) {
   var chatId = getOmadGroupChatId_();
   if (!chatId) throw new Error("Telegram guruh ID o'rnatilmagan.");
 

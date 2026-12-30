@@ -4595,13 +4595,18 @@ function buildOmadGroupReportMessage_(group, balances) {
   var rates = getOmadRates_();
   var first = group[0];
   var title = first.type === "Income" ? "🟢 YANGI KIRIM" : "🔴 YANGI CHIQIM";
-  var objectText = String(first.tenant || "").trim() || "Noma'lum";
   var period = transactionPeriod_(first);
   var periodText = formatPeriodLabel_(period) || "Noma'lum";
 
+  // A group written straight into the database can hold one transfer that paid
+  // two tenants' rents; the app itself never makes one. The total is for all of
+  // them, so all of them are named.
+  var objects = [];
   var transferLines = [];
   var total = 0;
   for (var i = 0; i < group.length; i++) {
+    var object = String(group[i].tenant || "").trim();
+    if (object && objects.indexOf(object) < 0) objects.push(object);
     // The value stored on the transaction, not today's rate.
     var valueUZS = transactionUZS_(group[i], rates);
     total += valueUZS;
@@ -4609,7 +4614,7 @@ function buildOmadGroupReportMessage_(group, balances) {
   }
 
   return (title +
-    "\n\n🏢 Obyekt: " + objectText +
+    "\n\n🏢 Obyekt: " + (objects.join(", ") || "Noma'lum") +
     "\n📅 Davr: " + periodText +
     "\n\n💸 O'tkazma:\n" + transferLines.join("\n") +
     "\nJami: " + formatUZS_(total) + " UZS" +
@@ -5069,7 +5074,7 @@ function buildJobQueueStatus_(doc) {
 
 function runJob_(doc, job) {
   if (job.type === "omad_transaction_report") return runOmadTransactionReportJob_(doc, job);
-  if (job.type === "omad_transaction_delete_report") return runOmadDeleteReportJob_(job);
+  if (job.type === "omad_transaction_delete_report") return runOmadDeleteReportJob_(job, doc);
   if (job.type === "cafe_close_day_report") return runCafeCloseDayReportJob_(job);
   if (isTaskJobType_(job.type)) return runTaskJob_(doc, job);
   throw new Error("Unknown job type: " + job.type);
@@ -5161,9 +5166,21 @@ function runOmadTransactionReportJob_(doc, job) {
   var existingMessageId = String(job.payload.messageId || group[0].msgId || "");
 
   if (existingMessageId) {
-    editTelegramMessage_(chatId, existingMessageId, text);
-    applyMsgIdToGroup_(doc, group, existingMessageId);
-    return;
+    var gone = false;
+    try {
+      editTelegramMessage_(chatId, existingMessageId, text);
+    } catch (editError) {
+      // Two answers that trying again can never change. "Not modified": the
+      // message already says exactly this, because the correction changed
+      // nothing the text shows (the payment method, say). "Not found": it was
+      // deleted, so an entry that counts would be left without a report.
+      gone = String(editError).indexOf("message to edit not found") >= 0;
+      if (!gone && String(editError).indexOf("message is not modified") < 0) throw editError;
+    }
+    if (!gone) {
+      applyMsgIdToGroup_(doc, group, existingMessageId);
+      return;
+    }
   }
 
   var response = sendTelegramMessage_(chatId, text);
@@ -5255,11 +5272,59 @@ function applyMsgIdToGroup_(doc, group, messageId) {
  * if the message is already gone the job has nothing left to do and is done.
  * Retrying that forever only produced a permanently failed queue entry, which
  * is what happened when one deletion was requested twice.
+ *
+ * A deletion the database queued (`unlessActive`, for rows retired with SQL) is
+ * a conclusion, not an instruction: "nothing active is left behind this
+ * message". A replacement may have been stored since, so that is checked again
+ * here. The app's own deletions are done as asked.
+ *
+ * The check and the deletion are one step under the script lock, which also
+ * makes the check read the stored rows and not what an earlier job of this run
+ * read. A replacement stored before the check keeps the message, whether or not
+ * its report is already running elsewhere. One stored after it has a report
+ * nobody can claim until the lock is free, so that report finds the message
+ * gone and sends a new one. Either way an active entry keeps a report.
  */
-function runOmadDeleteReportJob_(job) {
+function runOmadDeleteReportJob_(job, doc) {
   var messageId = String((job.payload && job.payload.messageId) || "");
   if (!messageId) return;
 
+  if (job.payload.unlessActive !== true) {
+    deleteOmadGroupMessage_(messageId);
+    return;
+  }
+
+  var lock = appScriptLock_();
+  lock.waitLock(20000);
+  try {
+    if (!ledgerMessageInUse_(doc, messageId)) deleteOmadGroupMessage_(messageId);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Whether a group message stands for an active entry: one that carries its id,
+ * or one in the entry group of any row that does. The second is a replacement
+ * whose report has not stamped the message on it yet; the trigger gives a
+ * report the message of any row of its group, so the same is looked at here.
+ */
+function ledgerMessageInUse_(doc, messageId) {
+  var rows = readLedgerRows_(doc);
+  var groups = {};
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (rows[i].msgId === messageId && rows[i].groupStored) groups[rows[i].groupId] = true;
+  }
+  for (i = 0; i < rows.length; i++) {
+    if (rows[i].status !== TX_STATUS_ACTIVE) continue;
+    if (rows[i].msgId === messageId) return true;
+    if (rows[i].groupStored && groups[rows[i].groupId] === true) return true;
+  }
+  return false;
+}
+
+function deleteOmadGroupMessage_(messageId) {
   var chatId = getOmadGroupChatId_();
   if (!chatId) throw new Error("Telegram guruh ID o'rnatilmagan.");
 
@@ -7925,6 +7990,9 @@ function ledgerRowToTransaction_(row, rowNumber) {
     // deterministic derivation the legacy sheet uses, so grouping is
     // consistent across both schemas and across the migration.
     groupId: String(row[22] || "").trim() || legacyEntryGroupId_(row[0]),
+    // The derived id also puts unrelated rows together ("sql_1", "sql_2"), so a
+    // reader that needs the grouping the data asserts can tell the two apart.
+    groupStored: !!String(row[22] || "").trim(),
     entryKind: normalizeEntryKind_(row[23])
   };
 }

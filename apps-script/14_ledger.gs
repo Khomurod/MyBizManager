@@ -161,6 +161,9 @@ function ledgerRowToTransaction_(row, rowNumber) {
     // deterministic derivation the legacy sheet uses, so grouping is
     // consistent across both schemas and across the migration.
     groupId: String(row[22] || "").trim() || legacyEntryGroupId_(row[0]),
+    // The derived id also puts unrelated rows together ("sql_1", "sql_2"), so a
+    // reader that needs the grouping the data asserts can tell the two apart.
+    groupStored: !!String(row[22] || "").trim(),
     entryKind: normalizeEntryKind_(row[23])
   };
 }
